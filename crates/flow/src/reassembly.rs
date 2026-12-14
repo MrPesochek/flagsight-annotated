@@ -4,6 +4,7 @@ const MAX_PENDING_SEGMENTS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Reassembler {
+    isn: Option<u32>,
     base: Option<u32>,
     data: Vec<u8>,
     pending: BTreeMap<usize, Vec<u8>>,
@@ -15,6 +16,7 @@ pub struct Reassembler {
 impl Reassembler {
     pub fn new(limit: usize) -> Self {
         Self {
+            isn: None,
             base: None,
             data: Vec::new(),
             pending: BTreeMap::new(),
@@ -40,14 +42,19 @@ impl Reassembler {
         self.base.is_some()
     }
 
+    pub fn isn(&self) -> Option<u32> {
+        self.isn
+    }
+
     pub fn set_isn(&mut self, isn: u32) {
         if self.base.is_none() {
+            self.isn = Some(isn);
             self.base = Some(isn.wrapping_add(1));
         }
     }
 
     pub fn push(&mut self, seq: u32, payload: &[u8]) -> usize {
-        if payload.is_empty() {
+        if payload.is_empty() || self.truncated {
             return 0;
         }
         let base = *self.base.get_or_insert(seq);
@@ -171,6 +178,16 @@ mod tests {
         r.push(0, b"abcdef");
         assert_eq!(r.data(), b"abcd");
         assert!(r.truncated);
+    }
+
+    #[test]
+    fn nothing_is_buffered_after_limit() {
+        let mut r = Reassembler::new(2);
+        r.set_isn(0);
+        r.push(1, b"abc");
+        assert_eq!(r.push(10, b"zz"), 0);
+        assert_eq!(r.flush(), 0);
+        assert_eq!(r.gaps, 0);
     }
 
     #[test]

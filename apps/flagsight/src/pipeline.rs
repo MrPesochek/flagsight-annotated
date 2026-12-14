@@ -1,6 +1,6 @@
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flagsight_capture::{CaptureError, PacketSource, RawPacket};
 use flagsight_flow::{Flow, FlowConfig, FlowTable};
@@ -10,6 +10,7 @@ use crate::cli::TableArgs;
 
 const CHANNEL_CAPACITY: usize = 4096;
 const EXPIRE_EVERY: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
@@ -47,6 +48,7 @@ pub struct Analyzer {
     table: FlowTable,
     stats: Stats,
     last_expire: Timestamp,
+    last_packet: Option<(Timestamp, Instant)>,
 }
 
 impl Analyzer {
@@ -55,12 +57,14 @@ impl Analyzer {
             table: FlowTable::new(config),
             stats: Stats::default(),
             last_expire: Timestamp::default(),
+            last_packet: None,
         }
     }
 
     pub fn feed(&mut self, raw: &RawPacket) -> Vec<Flow> {
         self.stats.packets += 1;
         self.stats.bytes += u64::from(raw.orig_len);
+        self.last_packet = Some((raw.ts, Instant::now()));
         let mut finished = match decode(raw.link, &raw.data) {
             Ok(packet) => {
                 self.stats.decoded += 1;
@@ -75,11 +79,24 @@ impl Analyzer {
                 Vec::new()
             }
         };
-        if raw.ts.since(self.last_expire) >= EXPIRE_EVERY {
-            self.last_expire = raw.ts;
-            finished.extend(self.table.expire(raw.ts));
-        }
+        finished.extend(self.expire_at(raw.ts));
         finished
+    }
+
+    pub fn tick(&mut self) -> Vec<Flow> {
+        let Some((ts, seen_at)) = self.last_packet else {
+            return Vec::new();
+        };
+        let elapsed = u64::try_from(seen_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.expire_at(Timestamp(ts.0.saturating_add(elapsed)))
+    }
+
+    fn expire_at(&mut self, now: Timestamp) -> Vec<Flow> {
+        if now.since(self.last_expire) < EXPIRE_EVERY {
+            return Vec::new();
+        }
+        self.last_expire = now;
+        self.table.expire(now)
     }
 
     pub fn finish(mut self) -> (Vec<Flow>, Stats) {
@@ -87,20 +104,33 @@ impl Analyzer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    Capture,
+    Wall,
+}
+
 pub fn run(
     source: PacketSource,
     config: FlowConfig,
+    clock: Clock,
     mut on_flow: impl FnMut(Flow),
 ) -> anyhow::Result<Stats> {
     let (rx, handle) = spawn_capture(source);
     let mut analyzer = Analyzer::new(config);
-    for item in rx {
+    loop {
+        let item = match clock {
+            Clock::Capture => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Clock::Wall => rx.recv_timeout(TICK),
+        };
         match item {
-            Ok(raw) => analyzer.feed(&raw).into_iter().for_each(&mut on_flow),
-            Err(e) => {
+            Ok(Ok(raw)) => analyzer.feed(&raw).into_iter().for_each(&mut on_flow),
+            Ok(Err(e)) => {
                 eprintln!("warning: capture stopped early: {e}");
                 break;
             }
+            Err(RecvTimeoutError::Timeout) => analyzer.tick().into_iter().for_each(&mut on_flow),
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     let (rest, stats) = analyzer.finish();

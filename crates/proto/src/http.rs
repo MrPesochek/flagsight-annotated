@@ -229,15 +229,20 @@ fn decode_chunked(rest: &[u8]) -> (Cow<'_, [u8]>, usize, bool) {
         };
         pos += line_len + 2;
         if size == 0 {
-            let trailer_end = rest[pos..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map_or(rest.len(), |i| pos + i + 2);
+            let trailers = &rest[pos..];
+            let trailer_end = if trailers.starts_with(b"\r\n") {
+                pos + 2
+            } else {
+                trailers
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(rest.len(), |i| pos + i + 4)
+            };
             return (Cow::Owned(out), trailer_end, true);
         }
-        let end = (pos + size).min(rest.len());
+        let end = pos.saturating_add(size).min(rest.len());
         out.extend_from_slice(&rest[pos..end]);
-        if end < pos + size {
+        if end - pos < size {
             return (Cow::Owned(out), rest.len(), false);
         }
         pos = (end + 2).min(rest.len());
@@ -298,6 +303,22 @@ mod tests {
         let (resp, used) = HttpResponse::parse(raw, Some("HEAD")).unwrap();
         assert!(resp.body.is_empty());
         assert_eq!(used, raw.len());
+    }
+
+    #[test]
+    fn huge_chunk_size_does_not_overflow() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc";
+        let (resp, _) = HttpResponse::parse(raw, None).unwrap();
+        assert!(!resp.complete);
+        assert_eq!(&resp.body[..], b"abc");
+    }
+
+    #[test]
+    fn chunked_trailers_are_skipped() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\nX-Sum: 1\r\n\r\nHTTP/1.1";
+        let (resp, used) = HttpResponse::parse(raw, None).unwrap();
+        assert_eq!(&resp.body[..], b"A");
+        assert_eq!(&raw[used..], b"HTTP/1.1");
     }
 
     #[test]

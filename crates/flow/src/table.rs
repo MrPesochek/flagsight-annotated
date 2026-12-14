@@ -27,6 +27,7 @@ impl Default for FlowConfig {
 #[derive(Debug, Default)]
 pub struct FlowTable {
     flows: HashMap<FlowKey, Flow>,
+    closed: HashMap<FlowKey, Timestamp>,
     next_id: u64,
     config: FlowConfig,
 }
@@ -35,6 +36,7 @@ impl FlowTable {
     pub fn new(config: FlowConfig) -> Self {
         Self {
             flows: HashMap::new(),
+            closed: HashMap::new(),
             next_id: 1,
             config,
         }
@@ -63,6 +65,7 @@ impl FlowTable {
 
     pub fn expire(&mut self, now: Timestamp) -> Vec<Flow> {
         let timeout = self.config.idle_timeout;
+        self.closed.retain(|_, t| now.since(*t) <= timeout);
         let stale: Vec<FlowKey> = self
             .flows
             .iter()
@@ -90,12 +93,21 @@ impl FlowTable {
         if flow.state == FlowState::Open {
             flow.state = state;
         }
+        if matches!(flow.state, FlowState::Closed | FlowState::Reset) {
+            self.closed.insert(*key, flow.last_seen);
+        }
         for dir in [Direction::ToServer, Direction::ToClient] {
             let offset = flow.streams[dir.index()].len();
             let added = flow.streams[dir.index()].flush();
             flow.record_chunk(dir, offset, added, flow.last_seen);
         }
         Some(flow)
+    }
+
+    fn recently_closed(&self, key: &FlowKey, now: Timestamp) -> bool {
+        self.closed
+            .get(key)
+            .is_some_and(|t| now.since(*t) <= self.config.idle_timeout)
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -119,13 +131,15 @@ impl FlowTable {
             && self
                 .flows
                 .get(&key)
-                .is_some_and(|f| f.client_syn.is_some() || f.bytes.iter().any(|&b| b > 0));
+                .is_some_and(|f| f.streams[Direction::ToServer.index()].isn() != Some(seg.seq));
         if reused {
             finished.extend(self.finish(&key, FlowState::Closed));
         }
 
         if !self.flows.contains_key(&key) {
-            if seg.payload.is_empty() && !seg.flags.has(TcpFlags::SYN) {
+            if seg.flags.has(TcpFlags::SYN) {
+                self.closed.remove(&key);
+            } else if seg.payload.is_empty() || self.recently_closed(&key, ts) {
                 return finished;
             }
             let (client, server) = if seg.flags.is_syn() {
@@ -171,8 +185,13 @@ impl FlowTable {
             flow.streams[i].set_isn(seg.seq);
         }
 
+        let data_seq = if seg.flags.has(TcpFlags::SYN) {
+            seg.seq.wrapping_add(1)
+        } else {
+            seg.seq
+        };
         let offset = flow.streams[i].len();
-        let added = flow.streams[i].push(seg.seq, seg.payload);
+        let added = flow.streams[i].push(data_seq, seg.payload);
         flow.record_chunk(dir, offset, added, ts);
 
         if seg.flags.has(TcpFlags::RST) {
@@ -229,5 +248,88 @@ impl FlowTable {
                 data: payload.to_vec(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flagsight_proto::ip::{IpPacket, IpProto};
+
+    use super::*;
+
+    fn tcp(from_client: bool, flags: u8, seq: u32, payload: &'static [u8]) -> Packet<'static> {
+        let (c, s) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let (src, dst, sp, dp) = if from_client {
+            (c, s, 40000, 80)
+        } else {
+            (s, c, 80, 40000)
+        };
+        Packet {
+            ip: IpPacket {
+                src,
+                dst,
+                proto: IpProto::Tcp,
+                ttl: 64,
+                id: 0,
+                dont_fragment: true,
+                fragment: false,
+                total_len: 0,
+                payload: &[],
+            },
+            transport: Transport::Tcp(TcpSegment {
+                src_port: sp,
+                dst_port: dp,
+                seq,
+                ack: 0,
+                flags: TcpFlags(flags),
+                window: 1024,
+                options_raw: &[],
+                payload,
+            }),
+        }
+    }
+
+    #[test]
+    fn syn_retransmit_is_not_a_new_connection() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        assert!(
+            t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b""))
+                .is_empty()
+        );
+        assert!(
+            t.process(Timestamp(1), &tcp(true, TcpFlags::SYN, 100, b""))
+                .is_empty()
+        );
+        assert_eq!(t.len(), 1);
+        let old = t.process(Timestamp(2), &tcp(true, TcpFlags::SYN, 999, b""));
+        assert_eq!(old.len(), 1);
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn data_in_syn_keeps_first_byte() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b"GET"));
+        t.process(Timestamp(1), &tcp(true, TcpFlags::ACK, 104, b" /"));
+        let flows = t.drain();
+        assert_eq!(flows[0].stream(Direction::ToServer), b"GET /");
+    }
+
+    #[test]
+    fn late_segment_after_close_is_dropped() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b""));
+        t.process(Timestamp(1), &tcp(true, TcpFlags::ACK, 101, b"hi"));
+        t.process(
+            Timestamp(2),
+            &tcp(true, TcpFlags::FIN | TcpFlags::ACK, 103, b""),
+        );
+        let closed = t.process(
+            Timestamp(3),
+            &tcp(false, TcpFlags::FIN | TcpFlags::ACK, 500, b""),
+        );
+        assert_eq!(closed.len(), 1);
+        t.process(Timestamp(4), &tcp(true, TcpFlags::ACK, 101, b"hi"));
+        assert!(t.is_empty());
     }
 }

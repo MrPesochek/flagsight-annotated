@@ -164,8 +164,11 @@ pub fn print_flow(flow: &Flow, raw: bool, max_body: usize) {
             syn.options.layout
         );
     }
-    if let (Some(sni), Some(ja3)) = (&summary.sni, &summary.ja3) {
-        println!("tls: sni={sni} ja3={ja3}");
+    if let Some(ja3) = &summary.ja3 {
+        println!(
+            "tls: sni={} ja3={ja3}",
+            summary.sni.as_deref().unwrap_or("-")
+        );
     }
     println!();
 

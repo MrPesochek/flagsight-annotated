@@ -174,10 +174,9 @@ impl Flow {
             }
             L4::Udp => {
                 let is_dns = self.server.port == 53
-                    || self
-                        .datagrams
-                        .first()
-                        .is_some_and(|d| DnsMessage::parse(&d.data).is_ok());
+                    || self.datagrams.first().is_some_and(|d| {
+                        DnsMessage::parse(&d.data).is_ok_and(|m| !m.questions.is_empty())
+                    });
                 if is_dns {
                     AppProto::Dns
                 } else {

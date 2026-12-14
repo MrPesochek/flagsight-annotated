@@ -12,6 +12,7 @@ use flagsight_proto::{Transport, decode};
 
 use crate::cli::{Cli, Command, FlowsArgs, LiveArgs, PacketsArgs, ShowArgs};
 use crate::output::FlowSummary;
+use crate::pipeline::Clock;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -28,11 +29,16 @@ fn flows(args: FlowsArgs) -> anyhow::Result<()> {
     let source =
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
     let mut summaries = Vec::new();
-    let stats = pipeline::run(source, pipeline::flow_config(&args.table), |flow| {
-        if args.port.is_none_or(|p| flow.server.port == p) {
-            summaries.push(FlowSummary::from_flow(&flow));
-        }
-    })?;
+    let stats = pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            if args.port.is_none_or(|p| flow.server.port == p) {
+                summaries.push(FlowSummary::from_flow(&flow));
+            }
+        },
+    )?;
     summaries.sort_by_key(|s| s.id);
 
     if args.json {
@@ -51,11 +57,16 @@ fn show(args: ShowArgs) -> anyhow::Result<()> {
     let source =
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
     let mut found = None;
-    pipeline::run(source, pipeline::flow_config(&args.table), |flow| {
-        if flow.id == args.flow_id {
-            found = Some(flow);
-        }
-    })?;
+    pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            if flow.id == args.flow_id {
+                found = Some(flow);
+            }
+        },
+    )?;
     let Some(flow) = found else {
         bail!("flow {} not found", args.flow_id);
     };
@@ -118,6 +129,7 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     let stats = pipeline::run(
         Box::new(capture),
         pipeline::flow_config(&args.table),
+        Clock::Wall,
         |flow| {
             if args.port.is_some_and(|p| flow.server.port != p) {
                 return;

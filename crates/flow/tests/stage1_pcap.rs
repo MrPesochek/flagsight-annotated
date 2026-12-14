@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::path::Path;
 
 use flagsight_capture::open_file;
@@ -5,7 +7,9 @@ use flagsight_flow::{AppProto, Direction, FlowConfig, FlowState, FlowTable, L4, 
 use flagsight_proto::decode;
 
 fn load(name: &str) -> Vec<flagsight_flow::Flow> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(name);
     let mut table = FlowTable::new(FlowConfig::default());
     let mut flows = Vec::new();
     for raw in open_file(&path).unwrap() {
