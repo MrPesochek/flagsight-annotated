@@ -1,0 +1,86 @@
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use flagsight_capture::open_file;
+use flagsight_detect::features::KNOWN_FEATURES;
+use flagsight_detect::{ClientTracker, Engine, RuleSet, Severity};
+use flagsight_flow::{Flow, FlowConfig, FlowTable};
+use flagsight_proto::decode;
+
+fn root() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+fn flows(name: &str) -> Vec<Flow> {
+    let mut table = FlowTable::new(FlowConfig::default());
+    let mut flows = Vec::new();
+    for raw in open_file(&root().join("tests/data").join(name)).unwrap() {
+        let raw = raw.unwrap();
+        flows.extend(table.process(raw.ts, &decode(raw.link, &raw.data).unwrap()));
+    }
+    flows.extend(table.drain());
+    flows.sort_by_key(|f| f.id);
+    flows
+}
+
+#[test]
+fn shipped_rules_file_is_valid() {
+    let rules = RuleSet::load(&root().join("rules.yaml")).unwrap();
+    assert!(rules.rules.len() >= 5);
+}
+
+#[test]
+fn every_extracted_feature_is_known() {
+    let engine = Engine::new(RuleSet::empty()).unwrap();
+    let clients = Mutex::new(ClientTracker::default());
+    for flow in flows("stage1.pcap") {
+        for subject in engine.extract(&flow, &clients) {
+            for (name, _) in subject.features.iter() {
+                assert!(
+                    KNOWN_FEATURES.contains(&name),
+                    "{name} missing from KNOWN_FEATURES"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn flag_in_response_is_critical() {
+    let rules = RuleSet::from_yaml("flag_regex: 'TEAM[0-9]{3}_[A-Z]{21}='").unwrap();
+    let engine = Engine::new(rules).unwrap();
+    let clients = Mutex::new(ClientTracker::default());
+    let flows = flows("stage1.pcap");
+    let analysis = engine.analyze(&flows[1], &clients);
+    let leak = &analysis.alerts[0];
+    assert_eq!(leak.rule, "flag-in-response");
+    assert_eq!(leak.severity, Severity::Critical);
+    assert!(leak.message.contains("TEAM001_BBBBBBBBBBBBBBBBBBBBB="));
+}
+
+#[test]
+fn game_attacks_are_detected() {
+    let engine = Engine::new(RuleSet::load(&root().join("rules.yaml")).unwrap()).unwrap();
+    let clients = Mutex::new(ClientTracker::default());
+    let mut alerts = Vec::new();
+    for flow in flows("game.pcap") {
+        alerts.extend(engine.analyze(&flow, &clients).alerts);
+    }
+    let fired = |rule: &str, client: &str| {
+        alerts
+            .iter()
+            .any(|a| a.rule == rule && a.client.starts_with(client))
+    };
+    assert!(fired("sqli", "10.60.6.2:"));
+    assert!(fired("path-traversal", "10.60.7.2:"));
+    assert!(fired("dns-tunnel", "10.60.1.2:"));
+    assert!(fired("flag-in-response", "10.60.5.2:"));
+    assert!(fired("hint:sqli", "10.60.6.2:"));
+    let leaks = alerts
+        .iter()
+        .filter(|a| a.rule == "flag-in-response")
+        .count();
+    assert_eq!(leaks, 13);
+}
