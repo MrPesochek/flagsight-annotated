@@ -9,6 +9,13 @@
 //! ретрансмиссией; ещё один — chunked), «сырой» TCP-сервис на порту 31337, DNS-запрос с ответом и
 //! один ICMP ping.
 
+// Атрибут с `!` относится ко всему файлу (крейту интеграционного теста). Исключение из clippy.toml
+// (allow-unwrap-in-tests) действует только внутри функций `#[test]` и модулей `#[cfg(test)]`, а
+// вспомогательная функция `load` ниже — обычная функция, и на её `.unwrap()` линт unwrap_used
+// срабатывал: `cargo clippy --all-targets -- -D warnings` завершался ошибкой. Весь этот файл —
+// тестовый код, паника здесь и есть способ сообщить о провале, поэтому линт выключен явно.
+#![allow(clippy::unwrap_used)]
+
 use std::path::Path;
 
 use flagsight_capture::open_file;
@@ -19,7 +26,9 @@ use flagsight_proto::decode;
 // макрос, подставляющий при компиляции путь к каталогу крейта: тест находит файл независимо от
 // текущего каталога.
 fn load(name: &str) -> Vec<flagsight_flow::Flow> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(name);
     let mut table = FlowTable::new(FlowConfig::default());
     let mut flows = Vec::new();
     // Здесь важна цепочка владения и заимствования: `raw` владеет байтами пакета;
@@ -27,11 +36,8 @@ fn load(name: &str) -> Vec<flagsight_flow::Flow> {
     // копирует нужное в таблицу. К следующей итерации `raw` уничтожается, но в таблице на него
     // уже никто не ссылается.
     //
-    // Про unwrap: исключение из clippy.toml (allow-unwrap-in-tests) действует только внутри
-    // функций с `#[test]` и модулей `#[cfg(test)]`. `load` — обычная вспомогательная функция,
-    // поэтому на три unwrap ниже `cargo clippy --all-targets -- -D warnings` сообщает об ошибке
-    // unwrap_used (сборка и тесты при этом проходят). Код здесь намеренно оставлен как в основном
-    // репозитории.
+    // Про unwrap: `load` — не `#[test]`-функция, поэтому unwrap здесь разрешён атрибутом
+    // `#![allow(clippy::unwrap_used)]` в начале файла, а не настройкой clippy.toml.
     for raw in open_file(&path).unwrap() {
         let raw = raw.unwrap();
         let packet = decode(raw.link, &raw.data).unwrap();

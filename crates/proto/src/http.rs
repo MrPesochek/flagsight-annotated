@@ -302,6 +302,14 @@ fn take_body(rest: &[u8], len: usize) -> (Cow<'_, [u8]>, usize, bool) {
 // Результат всегда `Cow::Owned`: куски разделены служебными строками, непрерывного среза с телом
 // в исходном буфере нет — приходится копировать в новый Vec. Любая неожиданность (нет `\r\n`, не
 // hex) — возвращаем то, что успели собрать, с complete = false.
+//
+// После нулевого куска могут идти «трейлеры» — дополнительные заголовки, которые сервер смог
+// посчитать только в конце (например, контрольная сумма):
+//    0\r\nX-Sum: 1\r\n\r\n
+// Тело заканчивается после пустой строки, закрывающей трейлеры, а не после первого `\r\n`.
+//
+// Важно помнить, что длину куска пишет противоположная сторона, то есть в CTF — противник. Вся
+// арифметика с ней обязана быть безопасной при любом значении вплоть до usize::MAX.
 fn decode_chunked(rest: &[u8]) -> (Cow<'_, [u8]>, usize, bool) {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -317,18 +325,39 @@ fn decode_chunked(rest: &[u8]) -> (Cow<'_, [u8]>, usize, bool) {
             return (Cow::Owned(out), rest.len(), false);
         };
         pos += line_len + 2;
-        // Последний кусок. После него идёт завершающая пустая строка; считаем, где она кончается,
-        // чтобы вернуть точное число потреблённых байт.
+        // Последний кусок. После него идёт либо сразу пустая строка (`\r\n` — трейлеров нет),
+        // либо строки трейлеров, заканчивающиеся пустой строкой (`\r\n\r\n`). Считаем, где это
+        // кончается, чтобы вернуть точное число потреблённых байт: по нему вызывающий находит
+        // начало СЛЕДУЮЩЕГО сообщения в том же соединении (keep-alive).
+        //
+        // Раньше искался просто первый `\r\n`. При наличии трейлеров разбор останавливался после
+        // первой их строки, и остаток (`\r\n` или ещё трейлеры) принимался за начало следующего
+        // ответа — все последующие обмены в соединении разъезжались. `windows(4)` — скользящее
+        // окно из четырёх байт; если конца нет (данные оборваны), считаем потреблённым всё.
         if size == 0 {
-            let trailer_end = rest[pos..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map_or(rest.len(), |i| pos + i + 2);
+            let trailers = &rest[pos..];
+            let trailer_end = if trailers.starts_with(b"\r\n") {
+                pos + 2
+            } else {
+                trailers
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(rest.len(), |i| pos + i + 4)
+            };
             return (Cow::Owned(out), trailer_end, true);
         }
-        let end = (pos + size).min(rest.len());
+        // `size` пришёл из сети: строка `ffffffffffffffff` — корректный hex и даёт usize::MAX.
+        // Обычное `pos + size` на таком значении переполняется: в debug-сборке это паника
+        // (анализатор падает от одного пакета противника), в release — молчаливое заворачивание
+        // через ноль, `end` оказывается МЕНЬШЕ `pos`, и срез `rest[pos..end]` паникует уже в
+        // любой сборке. `saturating_add` — сложение с насыщением: при переполнении результат
+        // равен usize::MAX, а следующий `min` обрезает его до длины буфера.
+        let end = pos.saturating_add(size).min(rest.len());
         out.extend_from_slice(&rest[pos..end]);
-        if end < pos + size {
+        // «Кусок получен не целиком?» Прежняя запись `end < pos + size` содержала то же
+        // переполнение. `end - pos` переполниться не может (end >= pos по построению) и равно
+        // числу реально взятых байт.
+        if end - pos < size {
             return (Cow::Owned(out), rest.len(), false);
         }
         // Пропускаем `\r\n` после данных куска.
@@ -394,6 +423,28 @@ mod tests {
         let (resp, used) = HttpResponse::parse(raw, Some("HEAD")).unwrap();
         assert!(resp.body.is_empty());
         assert_eq!(used, raw.len());
+    }
+
+    // Длина куска 0xffffffffffffffff = usize::MAX на 64-битной платформе. Тесты собираются в
+    // debug-профиле, где переполнение — паника, так что до исправления этот тест падал. Теперь
+    // тело — то, что реально пришло ("abc"), а сообщение помечено как неполное.
+    #[test]
+    fn huge_chunk_size_does_not_overflow() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc";
+        let (resp, _) = HttpResponse::parse(raw, None).unwrap();
+        assert!(!resp.complete);
+        assert_eq!(&resp.body[..], b"abc");
+    }
+
+    // После нулевого куска идёт трейлер `X-Sum: 1` и пустая строка, затем начало следующего
+    // ответа. `used` должен указывать ровно на него — трейлер не попадает ни в тело, ни в
+    // следующее сообщение.
+    #[test]
+    fn chunked_trailers_are_skipped() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\nX-Sum: 1\r\n\r\nHTTP/1.1";
+        let (resp, used) = HttpResponse::parse(raw, None).unwrap();
+        assert_eq!(&resp.body[..], b"A");
+        assert_eq!(&raw[used..], b"HTTP/1.1");
     }
 
     #[test]

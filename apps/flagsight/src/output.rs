@@ -209,9 +209,15 @@ pub fn print_flow(flow: &Flow, raw: bool, max_body: usize) {
             syn.options.layout
         );
     }
-    // Образец-кортеж: ветка выполнится, только если есть и SNI, и JA3.
-    if let (Some(sni), Some(ja3)) = (&summary.sni, &summary.ja3) {
-        println!("tls: sni={sni} ja3={ja3}");
+    // Строка про TLS печатается, если есть JA3, то есть ClientHello разобран. SNI необязателен:
+    // клиент, идущий по IP-адресу (типичный эксплойт), расширение server_name не шлёт. Раньше
+    // требовались и SNI, и JA3, и строка для таких соединений пропадала целиком. `as_deref`
+    // превращает &Option<String> в Option<&str>, `unwrap_or("-")` подставляет прочерк.
+    if let Some(ja3) = &summary.ja3 {
+        println!(
+            "tls: sni={} ja3={ja3}",
+            summary.sni.as_deref().unwrap_or("-")
+        );
     }
     println!();
 

@@ -25,6 +25,7 @@ use flagsight_proto::{Transport, decode};
 
 use crate::cli::{Cli, Command, FlowsArgs, LiveArgs, PacketsArgs, ShowArgs};
 use crate::output::FlowSummary;
+use crate::pipeline::Clock;
 
 // main может возвращать Result: при Err программа печатает ошибку (вместе с цепочкой причин из
 // anyhow) и завершается с ненулевым кодом. `anyhow::Result<T>` — это `Result<T, anyhow::Error>`,
@@ -53,16 +54,24 @@ fn flows(args: FlowsArgs) -> anyhow::Result<()> {
         // не выполняется. Затем `?` превращает CaptureError в anyhow::Error.
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
     let mut summaries = Vec::new();
-    // Третий аргумент — замыкание, которое конвейер вызывает для каждого завершённого потока. Оно
-    // захватывает `summaries` по изменяемой ссылке (поэтому его тип — FnMut), а `flow` получает
-    // по значению. От потока сразу оставляем только краткую сводку: сам Flow (с мегабайтами
-    // данных) уничтожается в конце замыкания, память не копится.
-    let stats = pipeline::run(source, pipeline::flow_config(&args.table), |flow| {
-        // `is_none_or`: фильтр не задан ИЛИ порт сервера совпадает.
-        if args.port.is_none_or(|p| flow.server.port == p) {
-            summaries.push(FlowSummary::from_flow(&flow));
-        }
-    })?;
+    // `Clock::Capture` — часами служит время пакетов из файла: дамп читается быстрее, чем
+    // записывался, и настенные часы тут ни при чём (см. pipeline::Clock).
+    //
+    // Последний аргумент — замыкание, которое конвейер вызывает для каждого завершённого потока.
+    // Оно захватывает `summaries` по изменяемой ссылке (поэтому его тип — FnMut), а `flow`
+    // получает по значению. От потока сразу оставляем только краткую сводку: сам Flow (с
+    // мегабайтами данных) уничтожается в конце замыкания, память не копится.
+    let stats = pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            // `is_none_or`: фильтр не задан ИЛИ порт сервера совпадает.
+            if args.port.is_none_or(|p| flow.server.port == p) {
+                summaries.push(FlowSummary::from_flow(&flow));
+            }
+        },
+    )?;
     // Потоки завершаются в произвольном порядке (короткие раньше длинных) — сортируем по номеру
     // для стабильного вывода.
     summaries.sort_by_key(|s| s.id);
@@ -88,13 +97,18 @@ fn show(args: ShowArgs) -> anyhow::Result<()> {
     let source =
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
     let mut found = None;
-    pipeline::run(source, pipeline::flow_config(&args.table), |flow| {
-        if flow.id == args.flow_id {
-            // Здесь замыкание забирает владение потоком и перекладывает его во внешнюю
-            // переменную.
-            found = Some(flow);
-        }
-    })?;
+    pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            if flow.id == args.flow_id {
+                // Здесь замыкание забирает владение потоком и перекладывает его во внешнюю
+                // переменную.
+                found = Some(flow);
+            }
+        },
+    )?;
     // let-else + макрос `bail!` из anyhow: «вернуть ошибку с таким текстом».
     let Some(flow) = found else {
         bail!("flow {} not found", args.flow_id);
@@ -182,6 +196,9 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
         // конвейеру всё равно, какой источник.
         Box::new(capture),
         pipeline::flow_config(&args.table),
+        // Живой захват: если пакетов нет, время всё равно идёт — конвейер раз в секунду сам
+        // проверяет таблицу на простаивающие потоки (см. pipeline::Clock::Wall).
+        Clock::Wall,
         |flow| {
             // В живом режиме поток печатается сразу, как только он завершился, — не дожидаясь
             // конца захвата.

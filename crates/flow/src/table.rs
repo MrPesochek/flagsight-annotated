@@ -5,6 +5,10 @@
 //! завершается одним из способов: FIN от обеих сторон (Closed), RST (Reset), тишина дольше
 //! idle_timeout или конец входных данных (Expired).
 //!
+//! После закрытия по FIN или RST ключ соединения ещё некоторое время помнится в `closed`
+//! («надгробие», tombstone): запоздавшие сегменты уже закрытого соединения не должны порождать
+//! новый поток-призрак.
+//!
 //! Ключевое решение по владению: завершённый поток УДАЛЯЕТСЯ из таблицы и возвращается
 //! вызывающему по значению (`Vec<Flow>`). Таблица хранит только живые соединения, память не
 //! растёт на долгом захвате, а потребитель получает полное владение потоком и может делать с ним
@@ -41,9 +45,14 @@ impl Default for FlowConfig {
 
 // `HashMap<FlowKey, Flow>` — поиск потока по ключу за O(1) в среднем: на каждый пакет приходится
 // один-два поиска.
+//
+// `closed` — надгробия: ключ соединения, закрытого по FIN/RST, и время его последнего пакета.
+// Хранится только ключ и метка времени (несколько десятков байт), а не сам поток — он уже отдан
+// потребителю. Записи живут не дольше idle_timeout и вычищаются в `expire`.
 #[derive(Debug, Default)]
 pub struct FlowTable {
     flows: HashMap<FlowKey, Flow>,
+    closed: HashMap<FlowKey, Timestamp>,
     next_id: u64,
     config: FlowConfig,
 }
@@ -52,6 +61,7 @@ impl FlowTable {
     pub fn new(config: FlowConfig) -> Self {
         Self {
             flows: HashMap::new(),
+            closed: HashMap::new(),
             next_id: 1,
             config,
         }
@@ -84,9 +94,10 @@ impl FlowTable {
         }
     }
 
-    // Закрывает потоки, молчащие дольше таймаута. «Сейчас» — это время последнего пакета, а не
-    // часы компьютера: так таймауты одинаково работают и в живом захвате, и при чтении вчерашнего
-    // файла.
+    // Закрывает потоки, молчащие дольше таймаута. «Сейчас» задаёт вызывающий: при чтении файла
+    // это время последнего пакета (таймауты одинаково работают и для вчерашнего дампа), а в живом
+    // захвате во время тишины — время последнего пакета плюс прошедшее по монотонным часам (см.
+    // `Analyzer::tick` в приложении). Сама таблица на часы компьютера не смотрит.
     //
     // Два шага вместо одного: сначала собираем ключи устаревших потоков в вектор, потом удаляем.
     // Удалять из HashMap во время итерации по ней нельзя: итератор держит неизменяемое
@@ -94,6 +105,9 @@ impl FlowTable {
     // либо один писатель» здесь спасает от порчи итератора (лекция 2).
     pub fn expire(&mut self, now: Timestamp) -> Vec<Flow> {
         let timeout = self.config.idle_timeout;
+        // Заодно забываем устаревшие надгробия: `retain` оставляет только записи, для которых
+        // замыкание вернуло true. Без этого `closed` рос бы на долгом захвате бесконечно.
+        self.closed.retain(|_, t| now.since(*t) <= timeout);
         let stale: Vec<FlowKey> = self
             .flows
             .iter()
@@ -131,12 +145,27 @@ impl FlowTable {
         if flow.state == FlowState::Open {
             flow.state = state;
         }
+        // Соединение закрыто штатно (FIN с обеих сторон) или оборвано (RST) — ставим надгробие.
+        // Для Expired не ставим: поток, закрытый по таймауту, может быть ещё жив, и его
+        // следующий сегмент должен продолжить сборку в новом потоке, а не пропасть. `*key` —
+        // FlowKey реализует Copy.
+        if matches!(flow.state, FlowState::Closed | FlowState::Reset) {
+            self.closed.insert(*key, flow.last_seen);
+        }
         for dir in [Direction::ToServer, Direction::ToClient] {
             let offset = flow.streams[dir.index()].len();
             let added = flow.streams[dir.index()].flush();
             flow.record_chunk(dir, offset, added, flow.last_seen);
         }
         Some(flow)
+    }
+
+    // Есть ли свежее надгробие для ключа: соединение закрылось не раньше чем idle_timeout назад.
+    // `is_some_and` — «Some и условие истинно» одним вызовом, без match.
+    fn recently_closed(&self, key: &FlowKey, now: Timestamp) -> bool {
+        self.closed
+            .get(key)
+            .is_some_and(|t| now.since(*t) <= self.config.idle_timeout)
     }
 
     // Порядковые номера потоков. `.max(1)` — номера начинаются с 1 даже у таблицы, созданной
@@ -160,25 +189,38 @@ impl FlowTable {
         let key = FlowKey::new(L4::Tcp, src, dst);
         let mut finished = Vec::new();
 
-        // Переиспользование портов: пришёл новый «чистый» SYN по ключу, на котором уже есть поток
-        // с рукопожатием или данными. Значит, это новое соединение с теми же адресами и портами
-        // (в CTF чекеры и эксплойты быстро перебирают порты). Старый поток закрываем, новый
-        // создадим ниже.
+        // Переиспользование портов: пришёл «чистый» SYN по ключу, на котором уже есть поток.
+        // Новое ли это соединение с теми же адресами и портами (в CTF чекеры и эксплойты быстро
+        // перебирают порты) — решаем по номеру ISN. Клиент, не дождавшись SYN+ACK, повторяет SYN
+        // с ТЕМ ЖЕ seq; новое соединение выбирает ISN заново (случайно). Поэтому совпадение seq с
+        // запомненным ISN клиента — ретрансмиссия, поток не трогаем; любое расхождение (в том
+        // числе isn() == None, когда SYN мы раньше не видели) — новое соединение: старый поток
+        // закрываем, новый создадим ниже.
+        //
+        // Прежнее условие («на ключе уже есть рукопожатие или данные») принимало каждый повтор
+        // SYN за новое соединение и дробило одно соединение на несколько потоков.
         let reused = seg.flags.is_syn()
             && self
                 .flows
                 .get(&key)
-                .is_some_and(|f| f.client_syn.is_some() || f.bytes.iter().any(|&b| b > 0));
+                .is_some_and(|f| f.streams[Direction::ToServer.index()].isn() != Some(seg.seq));
         if reused {
             // `extend` принимает любой IntoIterator; Option — итератор из нуля или одного
             // элемента, поэтому Option<Flow> добавляется в вектор без if let.
             finished.extend(self.finish(&key, FlowState::Closed));
         }
 
-        // Потока ещё нет — создаём. Пустые сегменты без SYN (например, запоздавший ACK после
-        // закрытия) поток не создают.
+        // Потока ещё нет — создаём, но не по любому сегменту:
+        //  - SYN (или SYN+ACK) всегда начинает поток и снимает надгробие: порты переиспользованы
+        //    законно, это уже новое соединение;
+        //  - пустые сегменты без SYN (например, запоздавший ACK после закрытия) поток не создают;
+        //  - сегмент с данными по ключу, который недавно закрылся, — это ретрансмиссия или
+        //    опоздавший пакет старого соединения. Раньше он создавал поток-призрак с обрывком
+        //    данных; теперь отбрасывается.
         if !self.flows.contains_key(&key) {
-            if seg.payload.is_empty() && !seg.flags.has(TcpFlags::SYN) {
+            if seg.flags.has(TcpFlags::SYN) {
+                self.closed.remove(&key);
+            } else if seg.payload.is_empty() || self.recently_closed(&key, ts) {
                 return finished;
             }
             // Кто клиент? Надёжный признак — SYN: его шлёт клиент (а SYN+ACK — сервер). Если
@@ -239,10 +281,19 @@ impl FlowTable {
             flow.streams[i].set_isn(seg.seq);
         }
 
+        // Данные прямо в SYN (TCP Fast Open, RFC 7413; так же может поступить и самодельный
+        // эксплойт). Флаг SYN сам занимает один номер последовательности, поэтому первый байт
+        // данных такого сегмента имеет номер seq + 1, а не seq. Без поправки сборщик считал бы
+        // сегмент начинающимся на байт раньше базы (ISN + 1) и отрезал бы первый байт данных.
+        let data_seq = if seg.flags.has(TcpFlags::SYN) {
+            seg.seq.wrapping_add(1)
+        } else {
+            seg.seq
+        };
         // Длина потока до и после push даёт координаты нового чанка. Для сегмента, пришедшего не
         // по порядку, added = 0 — чанк появится позже, когда дыра закроется.
         let offset = flow.streams[i].len();
-        let added = flow.streams[i].push(seg.seq, seg.payload);
+        let added = flow.streams[i].push(data_seq, seg.payload);
         flow.record_chunk(dir, offset, added, ts);
 
         // RST обрывает соединение немедленно. FIN закрывает только свою половину: поток завершён,
@@ -312,5 +363,98 @@ impl FlowTable {
                 data: payload.to_vec(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flagsight_proto::ip::{IpPacket, IpProto};
+
+    use super::*;
+
+    // Собирает TCP-пакет «руками», без байтов и парсера: клиент 10.0.0.1:40000, сервер
+    // 10.0.0.2:80. `payload: &'static [u8]` — в тестах данные задаются литералами `b"..."`,
+    // которые живут всю программу, поэтому и Packet получается `'static`.
+    fn tcp(from_client: bool, flags: u8, seq: u32, payload: &'static [u8]) -> Packet<'static> {
+        let (c, s) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let (src, dst, sp, dp) = if from_client {
+            (c, s, 40000, 80)
+        } else {
+            (s, c, 80, 40000)
+        };
+        Packet {
+            ip: IpPacket {
+                src,
+                dst,
+                proto: IpProto::Tcp,
+                ttl: 64,
+                id: 0,
+                dont_fragment: true,
+                fragment: false,
+                total_len: 0,
+                payload: &[],
+            },
+            transport: Transport::Tcp(TcpSegment {
+                src_port: sp,
+                dst_port: dp,
+                seq,
+                ack: 0,
+                flags: TcpFlags(flags),
+                window: 1024,
+                options_raw: &[],
+                payload,
+            }),
+        }
+    }
+
+    // Два SYN с одним ISN (100) — ретрансмиссия: поток один, ничего не завершилось. Третий SYN с
+    // другим ISN (999) — новое соединение на тех же портах: старый поток возвращается как
+    // завершённый, в таблице снова один (уже новый).
+    #[test]
+    fn syn_retransmit_is_not_a_new_connection() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        assert!(
+            t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b""))
+                .is_empty()
+        );
+        assert!(
+            t.process(Timestamp(1), &tcp(true, TcpFlags::SYN, 100, b""))
+                .is_empty()
+        );
+        assert_eq!(t.len(), 1);
+        let old = t.process(Timestamp(2), &tcp(true, TcpFlags::SYN, 999, b""));
+        assert_eq!(old.len(), 1);
+        assert_eq!(t.len(), 1);
+    }
+
+    // SYN с ISN 100 несёт "GET": эти байты имеют номера 101..103, следующий сегмент начинается со
+    // 104. До исправления первый байт терялся и получалось "ET /".
+    #[test]
+    fn data_in_syn_keeps_first_byte() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b"GET"));
+        t.process(Timestamp(1), &tcp(true, TcpFlags::ACK, 104, b" /"));
+        let flows = t.drain();
+        assert_eq!(flows[0].stream(Direction::ToServer), b"GET /");
+    }
+
+    // Соединение закрыто двумя FIN, после чего приходит повтор сегмента с данными. Благодаря
+    // надгробию он не создаёт новый поток: таблица остаётся пустой.
+    #[test]
+    fn late_segment_after_close_is_dropped() {
+        let mut t = FlowTable::new(FlowConfig::default());
+        t.process(Timestamp(0), &tcp(true, TcpFlags::SYN, 100, b""));
+        t.process(Timestamp(1), &tcp(true, TcpFlags::ACK, 101, b"hi"));
+        t.process(
+            Timestamp(2),
+            &tcp(true, TcpFlags::FIN | TcpFlags::ACK, 103, b""),
+        );
+        let closed = t.process(
+            Timestamp(3),
+            &tcp(false, TcpFlags::FIN | TcpFlags::ACK, 500, b""),
+        );
+        assert_eq!(closed.len(), 1);
+        t.process(Timestamp(4), &tcp(true, TcpFlags::ACK, 101, b"hi"));
+        assert!(t.is_empty());
     }
 }
