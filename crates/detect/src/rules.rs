@@ -1,0 +1,421 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{RuleError, RuleProblem};
+use crate::features::KNOWN_FEATURES;
+use crate::value::{FeatureSet, Value};
+
+pub const DEFAULT_FLAG_REGEX: &str = "[A-Z0-9]{31}=";
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize, Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl std::fmt::Display for Severity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Op {
+    #[serde(rename = "==")]
+    Eq,
+    #[serde(rename = "!=")]
+    Ne,
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "matches")]
+    Matches,
+    #[serde(rename = "in")]
+    In,
+}
+
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Contains => "contains",
+            Self::Matches => "matches",
+            Self::In => "in",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Literal {
+    Bool(bool),
+    Num(f64),
+    Text(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ConditionSpec {
+    All {
+        all: Vec<ConditionSpec>,
+    },
+    Any {
+        any: Vec<ConditionSpec>,
+    },
+    Not {
+        not: Box<ConditionSpec>,
+    },
+    Check {
+        feature: String,
+        op: Op,
+        value: Literal,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuleSpec {
+    pub name: String,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ban: bool,
+    pub when: ConditionSpec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RulesFile {
+    #[serde(default = "default_flag_regex")]
+    pub flag_regex: String,
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+}
+
+fn default_flag_regex() -> String {
+    DEFAULT_FLAG_REGEX.to_string()
+}
+
+#[derive(Debug, Clone)]
+enum Condition {
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    Check {
+        feature: String,
+        op: Op,
+        value: Literal,
+        regex: Option<Regex>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub name: String,
+    pub severity: Severity,
+    pub description: String,
+    pub ban: bool,
+    condition: Condition,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleSet {
+    pub flag_regex: String,
+    pub rules: Vec<Rule>,
+}
+
+impl RuleSet {
+    pub fn load(path: &Path) -> Result<Self, RuleError> {
+        let text = std::fs::read_to_string(path).map_err(|source| RuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_yaml(&text)
+    }
+
+    pub fn from_yaml(text: &str) -> Result<Self, RuleError> {
+        let file: RulesFile = serde_norway::from_str(text)?;
+        Self::compile(file)
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            flag_regex: default_flag_regex(),
+            rules: Vec::new(),
+        }
+    }
+
+    pub fn compile(file: RulesFile) -> Result<Self, RuleError> {
+        regex::bytes::Regex::new(&file.flag_regex).map_err(RuleError::FlagRegex)?;
+
+        let mut problems = Vec::new();
+        let mut seen = HashSet::new();
+        let mut rules = Vec::with_capacity(file.rules.len());
+        for spec in file.rules {
+            if !seen.insert(spec.name.clone()) {
+                problems.push(RuleProblem::Duplicate {
+                    rule: spec.name.clone(),
+                });
+            }
+            let condition = compile_condition(&spec.name, spec.when, &mut problems);
+            rules.push(Rule {
+                name: spec.name,
+                severity: spec.severity,
+                description: spec.description,
+                ban: spec.ban,
+                condition,
+            });
+        }
+
+        if problems.is_empty() {
+            Ok(Self {
+                flag_regex: file.flag_regex,
+                rules,
+            })
+        } else {
+            Err(RuleError::Invalid(problems))
+        }
+    }
+
+    pub fn matching<'r>(&'r self, features: &FeatureSet<'_>) -> impl Iterator<Item = &'r Rule> {
+        self.rules
+            .iter()
+            .filter(move |r| r.condition.eval(features))
+    }
+}
+
+fn compile_condition(
+    rule: &str,
+    spec: ConditionSpec,
+    problems: &mut Vec<RuleProblem>,
+) -> Condition {
+    match spec {
+        ConditionSpec::All { all } => Condition::All(
+            all.into_iter()
+                .map(|c| compile_condition(rule, c, problems))
+                .collect(),
+        ),
+        ConditionSpec::Any { any } => Condition::Any(
+            any.into_iter()
+                .map(|c| compile_condition(rule, c, problems))
+                .collect(),
+        ),
+        ConditionSpec::Not { not } => {
+            Condition::Not(Box::new(compile_condition(rule, *not, problems)))
+        }
+        ConditionSpec::Check { feature, op, value } => {
+            if !KNOWN_FEATURES.contains(&feature.as_str()) {
+                problems.push(RuleProblem::UnknownFeature {
+                    rule: rule.to_string(),
+                    feature: feature.clone(),
+                });
+            }
+            let expected = match (op, &value) {
+                (Op::Gt | Op::Ge | Op::Lt | Op::Le, Literal::Num(_)) => None,
+                (Op::Gt | Op::Ge | Op::Lt | Op::Le, _) => Some("number"),
+                (Op::Contains | Op::Matches, Literal::Text(_)) => None,
+                (Op::Contains | Op::Matches, _) => Some("string"),
+                (Op::In, Literal::List(_)) => None,
+                (Op::In, _) => Some("list"),
+                (Op::Eq | Op::Ne, Literal::List(_)) => Some("scalar"),
+                (Op::Eq | Op::Ne, _) => None,
+            };
+            if let Some(expected) = expected {
+                problems.push(RuleProblem::WrongValue {
+                    rule: rule.to_string(),
+                    feature: feature.clone(),
+                    op: op.name(),
+                    expected,
+                });
+            }
+            let regex = match (&op, &value) {
+                (Op::Matches, Literal::Text(pattern)) => match Regex::new(pattern) {
+                    Ok(re) => Some(re),
+                    Err(e) => {
+                        problems.push(RuleProblem::BadRegex {
+                            rule: rule.to_string(),
+                            feature: feature.clone(),
+                            message: e.to_string(),
+                        });
+                        None
+                    }
+                },
+                _ => None,
+            };
+            Condition::Check {
+                feature,
+                op,
+                value,
+                regex,
+            }
+        }
+    }
+}
+
+impl Condition {
+    fn eval(&self, features: &FeatureSet<'_>) -> bool {
+        match self {
+            Self::All(items) => items.iter().all(|c| c.eval(features)),
+            Self::Any(items) => items.iter().any(|c| c.eval(features)),
+            Self::Not(inner) => !inner.eval(features),
+            Self::Check {
+                feature,
+                op,
+                value,
+                regex,
+            } => features
+                .get(feature)
+                .is_some_and(|actual| compare(actual, *op, value, regex.as_ref())),
+        }
+    }
+}
+
+fn compare(actual: &Value<'_>, op: Op, expected: &Literal, regex: Option<&Regex>) -> bool {
+    match (op, expected) {
+        (Op::Eq, _) => equals(actual, expected),
+        (Op::Ne, _) => !equals(actual, expected),
+        (Op::Gt | Op::Ge | Op::Lt | Op::Le, Literal::Num(n)) => {
+            actual.as_num().is_some_and(|a| match op {
+                Op::Gt => a > *n,
+                Op::Ge => a >= *n,
+                Op::Lt => a < *n,
+                _ => a <= *n,
+            })
+        }
+        (Op::Contains, Literal::Text(t)) => actual
+            .as_text()
+            .is_some_and(|a| a.to_lowercase().contains(&t.to_lowercase())),
+        (Op::Matches, _) => match (actual.as_text(), regex) {
+            (Some(a), Some(re)) => re.is_match(a),
+            _ => false,
+        },
+        (Op::In, Literal::List(items)) => actual
+            .as_text()
+            .is_some_and(|a| items.iter().any(|i| i == a)),
+        _ => false,
+    }
+}
+
+fn equals(actual: &Value<'_>, expected: &Literal) -> bool {
+    match (actual, expected) {
+        (Value::Bool(a), Literal::Bool(b)) => a == b,
+        (Value::Num(a), Literal::Num(b)) => (a - b).abs() < f64::EPSILON,
+        (Value::Text(a), Literal::Text(b)) => a == b,
+        (Value::Num(a), Literal::Bool(b)) => (*a != 0.0) == *b,
+        (Value::Bool(a), Literal::Num(b)) => f64::from(u8::from(*a)) == *b,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = r#"
+flag_regex: "FLAG\\{[a-z]+\\}"
+rules:
+  - name: sqli
+    severity: high
+    ban: true
+    when:
+      any:
+        - { feature: content.sql_keywords, op: ">=", value: 2 }
+        - { feature: http.path, op: matches, value: "(?i)union.+select" }
+  - name: odd-client
+    when:
+      all:
+        - { feature: http.user_agent, op: contains, value: "python" }
+        - not: { feature: http.method, op: in, value: [GET, POST] }
+"#;
+
+    fn features(pairs: &[(&'static str, Value<'static>)]) -> FeatureSet<'static> {
+        let mut fs = FeatureSet::default();
+        for (k, v) in pairs {
+            fs.set(k, v.clone());
+        }
+        fs
+    }
+
+    #[test]
+    fn parses_and_evaluates_nested_conditions() {
+        let rules = RuleSet::from_yaml(YAML).unwrap();
+        assert_eq!(rules.flag_regex, "FLAG\\{[a-z]+\\}");
+        assert_eq!(rules.rules.len(), 2);
+        assert!(rules.rules[0].ban);
+
+        let fs = features(&[("content.sql_keywords", Value::from(3usize))]);
+        let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["sqli"]);
+
+        let fs = features(&[
+            ("http.user_agent", Value::from("Python-urllib/3.11")),
+            ("http.method", Value::from("PUT")),
+        ]);
+        let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["odd-client"]);
+    }
+
+    #[test]
+    fn missing_feature_never_matches() {
+        let rules = RuleSet::from_yaml(YAML).unwrap();
+        assert_eq!(rules.matching(&FeatureSet::default()).count(), 0);
+    }
+
+    #[test]
+    fn collects_every_problem_instead_of_stopping_at_first() {
+        let bad = r#"
+rules:
+  - name: a
+    when: { feature: http.nope, op: ">", value: 1 }
+  - name: a
+    when: { feature: http.path, op: matches, value: "(" }
+  - name: c
+    when: { feature: http.status, op: ">", value: "x" }
+"#;
+        let Err(RuleError::Invalid(problems)) = RuleSet::from_yaml(bad) else {
+            panic!("expected validation errors");
+        };
+        assert_eq!(problems.len(), 4);
+        assert!(matches!(problems[0], RuleProblem::UnknownFeature { .. }));
+        assert!(matches!(problems[1], RuleProblem::Duplicate { .. }));
+        assert!(matches!(problems[2], RuleProblem::BadRegex { .. }));
+        assert!(matches!(problems[3], RuleProblem::WrongValue { .. }));
+    }
+
+    #[test]
+    fn yaml_syntax_error_is_reported_first() {
+        assert!(matches!(
+            RuleSet::from_yaml("rules: [ {"),
+            Err(RuleError::Yaml(_))
+        ));
+    }
+}

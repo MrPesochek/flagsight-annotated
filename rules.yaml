@@ -1,0 +1,70 @@
+flag_regex: "[A-Z0-9]{31}="
+
+rules:
+  - name: sqli
+    severity: high
+    ban: true
+    description: SQL keywords in request parameters
+    when:
+      any:
+        - { feature: content.sql_keywords, op: ">=", value: 3 }
+        - all:
+            - { feature: content.sql_keywords, op: ">=", value: 2 }
+            - { feature: content.special_chars, op: ">=", value: 2 }
+
+  - name: command-injection
+    severity: high
+    ban: true
+    description: shell metacharacters and commands in input
+    when:
+      all:
+        - { feature: content.shell_keywords, op: ">=", value: 3 }
+        - { feature: content.special_chars, op: ">=", value: 2 }
+
+  - name: template-injection
+    severity: high
+    ban: true
+    when:
+      any:
+        - { feature: content.template_keywords, op: ">=", value: 2 }
+        - { feature: http.path, op: matches, value: "\\{\\{.*\\}\\}" }
+
+  - name: path-traversal
+    severity: medium
+    ban: true
+    when:
+      { feature: content.traversal, op: ">=", value: 1 }
+
+  - name: double-encoding
+    severity: medium
+    when:
+      { feature: content.double_url_encoded, op: "==", value: true }
+
+  - name: odd-body
+    severity: low
+    description: body does not match its Content-Type
+    when:
+      { feature: http.content_type_mismatch, op: "==", value: true }
+
+  - name: binary-in-text-protocol
+    severity: low
+    when:
+      all:
+        - { feature: net.app, op: "==", value: "?" }
+        - { feature: content.nonprintable, op: ">=", value: 8 }
+        - { feature: content.len, op: "<", value: 4096 }
+
+  - name: scanner
+    severity: medium
+    description: many distinct endpoints with mostly errors
+    when:
+      all:
+        - { feature: client.distinct_paths, op: ">=", value: 20 }
+        - { feature: client.error_ratio, op: ">=", value: 0.5 }
+
+  - name: dns-tunnel
+    severity: medium
+    when:
+      all:
+        - { feature: dns.qname_len, op: ">=", value: 60 }
+        - { feature: dns.label_entropy, op: ">=", value: 3.5 }
