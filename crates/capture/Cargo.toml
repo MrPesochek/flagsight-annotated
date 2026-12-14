@@ -1,0 +1,17 @@
+[package]
+name = "flagsight-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["live"]
+live = ["dep:pcap"]
+
+[dependencies]
+flagsight-proto.workspace = true
+thiserror.workspace = true
+pcap = { workspace = true, optional = true }
+
+[lints]
+workspace = true
