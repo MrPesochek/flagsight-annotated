@@ -12,6 +12,7 @@ live = ["flagsight-capture/live"]
 flagsight-proto.workspace = true
 flagsight-capture.workspace = true
 flagsight-flow.workspace = true
+flagsight-detect.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

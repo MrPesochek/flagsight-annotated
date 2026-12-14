@@ -1,18 +1,26 @@
+mod analysis;
 mod cli;
 mod output;
 mod pipeline;
+mod report;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use flagsight_capture::open_file;
 use flagsight_proto::{Transport, decode};
 
-use crate::cli::{Cli, Command, FlowsArgs, LiveArgs, PacketsArgs, ShowArgs};
+use flagsight_detect::{Alert, ClientTracker, Severity, SubjectKind};
+
+use crate::analysis::SharedEngine;
+use crate::cli::{
+    AnalyzeArgs, Cli, Command, FlowsArgs, InspectArgs, LiveArgs, PacketsArgs, ShowArgs,
+};
 use crate::output::FlowSummary;
 use crate::pipeline::Clock;
+use crate::report::Collector;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -20,6 +28,8 @@ fn main() -> anyhow::Result<()> {
         Command::Flows(args) => flows(args),
         Command::Show(args) => show(args),
         Command::Packets(args) => packets(args),
+        Command::Analyze(args) => analyze(args),
+        Command::Inspect(args) => inspect(args),
         Command::Live(args) => live(args),
         Command::Interfaces => interfaces(),
     }
@@ -74,6 +84,117 @@ fn show(args: ShowArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
+    let source =
+        open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
+    let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
+    let min = Severity::from(args.min_severity);
+    let mut collector = Collector::default();
+    let stats = analysis::analyze(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        &engine,
+        analysis::worker_count(args.workers),
+        |result| {
+            emit_alerts(&result.alerts, min, false);
+            collector.add(result);
+        },
+    )?;
+    collector.sort();
+    output::print_alert_summary(&collector);
+    output::print_stats(&stats, collector.flows.len());
+    if let Some(path) = &args.report {
+        report::write(path, &stats, &collector)?;
+        eprintln!("report written to {}", path.display());
+    }
+    Ok(())
+}
+
+fn emit_alerts(alerts: &[Alert], min: Severity, json: bool) {
+    for alert in alerts.iter().filter(|a| a.severity >= min) {
+        if json {
+            match serde_json::to_string(alert) {
+                Ok(line) => println!("{line}"),
+                Err(e) => eprintln!("warning: {e}"),
+            }
+        } else {
+            output::print_alert(alert);
+        }
+    }
+}
+
+fn inspect(args: InspectArgs) -> anyhow::Result<()> {
+    let source =
+        open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
+    let engine = analysis::load_engine(&args.rules)?;
+    let mut flows = Vec::new();
+    pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            if flow.id <= args.flow_id {
+                flows.push(flow);
+            }
+        },
+    )?;
+    flows.sort_by_key(|f| f.id);
+    let clients = Mutex::new(ClientTracker::default());
+    let Some(target) = flows.iter().position(|f| f.id == args.flow_id) else {
+        bail!("flow {} not found", args.flow_id);
+    };
+    for flow in &flows[..target] {
+        engine.extract(flow, &clients);
+    }
+    let flow = &flows[target];
+    let analysis = engine.analyze(flow, &clients);
+    let wanted = |kind: &SubjectKind| match (args.exchange, kind) {
+        (None, _) => true,
+        (Some(n), SubjectKind::Http { index }) => n == *index,
+        (Some(_), _) => false,
+    };
+
+    if args.json {
+        let subjects: Vec<_> = analysis
+            .subjects
+            .iter()
+            .filter(|s| wanted(&s.kind))
+            .map(|s| serde_json::json!({ "kind": s.kind, "ts": s.ts.secs_f64(), "features": s.features }))
+            .collect();
+        let alerts: Vec<_> = analysis
+            .alerts
+            .iter()
+            .filter(|a| wanted(&a.subject))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "flow": flow.id, "subjects": subjects, "alerts": alerts })
+            )?
+        );
+        return Ok(());
+    }
+
+    println!("flow {}  {} -> {}", flow.id, flow.client, flow.server);
+    for subject in analysis.subjects.iter().filter(|s| wanted(&s.kind)) {
+        output::print_subject(subject);
+        let alerts: Vec<_> = analysis
+            .alerts
+            .iter()
+            .filter(|a| a.subject == subject.kind)
+            .collect();
+        if alerts.is_empty() {
+            println!("  no alerts");
+        }
+        for alert in alerts {
+            println!("  ! {} [{}] {}", alert.rule, alert.severity, alert.message);
+        }
+        println!();
+    }
+    Ok(())
+}
+
 fn packets(args: PacketsArgs) -> anyhow::Result<()> {
     let source =
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
@@ -119,34 +240,44 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     let handler_stop = Arc::clone(&stop);
     ctrlc::set_handler(move || handler_stop.store(true, Ordering::Relaxed))?;
 
+    let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
+    let reloader = analysis::spawn_reloader(
+        args.rules.rules.clone(),
+        args.rules.flag_regex.clone(),
+        Arc::clone(&engine),
+        Arc::clone(&stop),
+    );
     let capture = LiveCapture::open(&args.interface, args.filter.as_deref(), Arc::clone(&stop))
         .with_context(|| format!("cannot capture on {}", args.interface))?;
     eprintln!("capturing on {}, press Ctrl-C to stop", args.interface);
-    if !args.json {
-        output::print_header();
-    }
-    let mut count = 0usize;
-    let stats = pipeline::run(
+
+    let min = Severity::from(args.min_severity);
+    let mut collector = Collector::default();
+    let stats = analysis::analyze(
         Box::new(capture),
         pipeline::flow_config(&args.table),
         Clock::Wall,
-        |flow| {
-            if args.port.is_some_and(|p| flow.server.port != p) {
+        &engine,
+        analysis::worker_count(args.workers),
+        |result| {
+            if args.port.is_some_and(|p| result.flow.server.port != p) {
                 return;
             }
-            count += 1;
-            let summary = FlowSummary::from_flow(&flow);
-            if args.json {
-                match serde_json::to_string(&summary) {
-                    Ok(line) => println!("{line}"),
-                    Err(e) => eprintln!("warning: {e}"),
-                }
-            } else {
-                summary.print_line();
-            }
+            emit_alerts(&result.alerts, min, args.json);
+            collector.add(result);
         },
     )?;
-    output::print_stats(&stats, count);
+    stop.store(true, Ordering::Relaxed);
+    if reloader.join().is_err() {
+        eprintln!("warning: rules reloader panicked");
+    }
+    collector.sort();
+    output::print_alert_summary(&collector);
+    output::print_stats(&stats, collector.flows.len());
+    if let Some(path) = &args.report {
+        report::write(path, &stats, &collector)?;
+        eprintln!("report written to {}", path.display());
+    }
     Ok(())
 }
 

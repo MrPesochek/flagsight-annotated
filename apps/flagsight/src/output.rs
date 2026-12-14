@@ -1,11 +1,14 @@
 use std::borrow::Cow;
 
+use flagsight_detect::{Alert, Severity, Subject, SubjectKind};
 use flagsight_flow::{AppProto, Direction, Flow, FlowState, http_exchanges};
+use flagsight_proto::Timestamp;
 use flagsight_proto::http::Header;
 use flagsight_proto::tls::ClientHello;
 use serde::Serialize;
 
 use crate::pipeline::Stats;
+use crate::report::Collector;
 
 #[derive(Debug, Serialize)]
 pub struct FlowSummary {
@@ -234,6 +237,71 @@ fn print_segments(flow: &Flow, max: usize) {
         println!("[{}] {} {} bytes", d.ts, d.dir.arrow(), d.data.len());
         print_body(&d.data, max);
         println!();
+    }
+}
+
+pub fn print_alert(alert: &Alert) {
+    let tag = match alert.severity {
+        Severity::Critical => "CRIT",
+        Severity::High => "HIGH",
+        Severity::Medium => "MED ",
+        Severity::Low => "LOW ",
+        Severity::Info => "INFO",
+    };
+    let at = match alert.subject {
+        SubjectKind::Http { index } => format!("#{index}"),
+        SubjectKind::Stream | SubjectKind::Datagrams => String::new(),
+    };
+    println!(
+        "[{tag}] {}  flow {}{at}  {} -> {}  {}: {}",
+        Timestamp((alert.ts * 1e6) as u64),
+        alert.flow_id,
+        alert.client,
+        alert.server,
+        alert.rule,
+        alert.message,
+    );
+}
+
+pub fn print_alert_summary(collector: &Collector) {
+    eprintln!();
+    eprintln!("alerts by rule:");
+    for (rule, count) in collector.by_rule() {
+        eprintln!("  {count:>6}  {rule}");
+    }
+    let leaks: Vec<_> = collector.leaks().collect();
+    if !leaks.is_empty() {
+        eprintln!("flag leaks: {}", leaks.len());
+        for alert in leaks {
+            eprintln!(
+                "  flow {:>6}  {}  {}",
+                alert.flow_id, alert.client, alert.message
+            );
+        }
+    }
+}
+
+pub fn print_subject(subject: &Subject<'_>) {
+    let title = match (&subject.kind, &subject.exchange) {
+        (SubjectKind::Http { index }, Some(ex)) => format!(
+            "http exchange #{index}: {} {} -> {}",
+            ex.request.method,
+            ex.request.target,
+            ex.response.as_ref().map_or(0, |r| r.status)
+        ),
+        (SubjectKind::Stream, _) => "tcp stream".to_string(),
+        (SubjectKind::Datagrams, _) => "udp datagrams".to_string(),
+        _ => "subject".to_string(),
+    };
+    println!("== {title}  at {}", subject.ts);
+    let mut group = "";
+    for (name, value) in subject.features.iter() {
+        let prefix = name.split('.').next().unwrap_or(name);
+        if prefix != group {
+            group = prefix;
+            println!("  [{group}]");
+        }
+        println!("    {name:<28} {value}");
     }
 }
 

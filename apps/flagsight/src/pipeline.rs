@@ -12,7 +12,7 @@ const CHANNEL_CAPACITY: usize = 4096;
 const EXPIRE_EVERY: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct Stats {
     pub packets: u64,
     pub decoded: u64,
