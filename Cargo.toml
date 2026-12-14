@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/proto",
+    "crates/capture",
+    "crates/flow",
+    "apps/flagsight",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+flagsight-proto = { path = "crates/proto" }
+flagsight-capture = { path = "crates/capture", default-features = false }
+flagsight-flow = { path = "crates/flow" }
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+md-5 = "0.10"
+pcap = "2"
+ctrlc = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+
+[profile.release]
+debug = 1
