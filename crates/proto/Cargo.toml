@@ -1,0 +1,20 @@
+# Крейт flagsight-proto: парсеры сетевых протоколов (Ethernet, IP, TCP, UDP, ICMP, DNS, TLS
+# ClientHello, HTTP/1.x). Самый нижний уровень проекта: ничего не знает ни о файлах, ни о потоках,
+# ни о CLI — только «байты на входе, структура на выходе».
+
+[package]
+name = "flagsight-proto"
+# Эти три поля наследуются из [workspace.package] корневого манифеста.
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Версии берутся из [workspace.dependencies]; здесь только сам факт подключения.
+thiserror.workspace = true
+flate2.workspace = true
+md-5.workspace = true
+
+# Подключаем общую политику линтеров (forbid unsafe, deny unwrap).
+[lints]
+workspace = true

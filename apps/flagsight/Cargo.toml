@@ -1,0 +1,31 @@
+# Бинарный крейт flagsight — само приложение (CLI). Единственное место, где есть потоки ОС, печать
+# на экран, anyhow и обработка Ctrl-C. Вся логика разбора живёт в библиотечных крейтах, поэтому её
+# можно тестировать без запуска программы.
+
+[package]
+name = "flagsight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Приложение «пробрасывает» feature вниз: `flagsight/live` включает `flagsight-capture/live`.
+# Сборка без libpcap: `cargo build -p flagsight --no-default-features` — команды live и interfaces
+# тогда честно отвечают ошибкой «built without the live feature».
+[features]
+default = ["live"]
+live = ["flagsight-capture/live"]
+
+[dependencies]
+flagsight-proto.workspace = true
+flagsight-capture.workspace = true
+flagsight-flow.workspace = true
+# anyhow — только в приложении: здесь ошибку уже не разбирают по вариантам, а показывают человеку
+# с контекстом. В библиотеках — thiserror (лекция 5; лонгрид 07 «Ошибка как публичный контракт»).
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ctrlc.workspace = true
+
+[lints]
+workspace = true

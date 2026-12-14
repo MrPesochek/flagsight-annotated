@@ -1,9 +1,5 @@
-# flagsight-annotated
+# flagsight
 
-Учебная копия проекта **flagsight** (анализатор трафика для Attack-Defense CTF на Rust).
+Traffic analyzer for Attack-Defense CTF games, written in Rust.
 
-Код здесь тот же, что в основном репозитории, но с подробными комментариями на русском,
-а в `docs/` лежат разборы каждого этапа: какие концепции Rust использованы, ссылки на
-лекции и лонгриды курса и вопросы к защите с ответами.
-
-Каждый этап приходит отдельным pull request'ом.
+Work in progress.

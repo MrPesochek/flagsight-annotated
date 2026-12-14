@@ -1,0 +1,33 @@
+# Крейт flagsight-capture: источники «сырых» пакетов — файл pcap, файл pcapng и живой захват с
+# сетевого интерфейса. Наружу все три выглядят одинаково: итератор по Result<RawPacket,
+# CaptureError>.
+
+[package]
+name = "flagsight-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Cargo features — условная компиляция на уровне пакета (лекция 5, слайд «Features как
+# настраиваемый функционал»).
+#
+# `live = ["dep:pcap"]` означает: feature `live` включает опциональную зависимость pcap. Без неё
+# крейт собирается без libpcap вообще (нужно, например, в CI или на машине без libpcap-dev):
+# чтение файлов pcap/pcapng написано вручную и системных библиотек не требует. В коде на feature
+# реагируют атрибуты `#[cfg(feature = "live")]`.
+#
+# default = ["live"] — если крейт подключить «как есть», живой захват включён. Workspace
+# подключает его с default-features = false, см. корневой Cargo.toml.
+[features]
+default = ["live"]
+live = ["dep:pcap"]
+
+[dependencies]
+flagsight-proto.workspace = true
+thiserror.workspace = true
+# optional = true — зависимость компилируется только когда включена feature, которая на неё
+# ссылается (`dep:pcap`).
+pcap = { workspace = true, optional = true }
+
+[lints]
+workspace = true

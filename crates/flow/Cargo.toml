@@ -1,0 +1,22 @@
+# Крейт flagsight-flow: превращает отдельные пакеты в «потоки» (соединения): таблица потоков,
+# сборка TCP-потока байтов (reassembly), разбор HTTP-обменов поверх собранного потока.
+#
+# Зависит только от proto: ему всё равно, откуда пришёл пакет — из файла или с интерфейса.
+
+[package]
+name = "flagsight-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flagsight-proto.workspace = true
+
+[lints]
+workspace = true
+
+# dev-dependencies нужны только тестам и примерам. Интеграционный тест tests/stage1_pcap.rs читает
+# настоящий pcap-файл, для этого ему нужен capture (без feature `live`, то есть без libpcap). В
+# обычную сборку библиотеки эта зависимость не попадает.
+[dev-dependencies]
+flagsight-capture.workspace = true
