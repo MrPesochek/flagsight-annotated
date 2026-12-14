@@ -4,6 +4,7 @@ members = [
     "crates/proto",
     "crates/capture",
     "crates/flow",
+    "crates/detect",
     "apps/flagsight",
 ]
 
@@ -17,6 +18,7 @@ rust-version = "1.88"
 flagsight-proto = { path = "crates/proto" }
 flagsight-capture = { path = "crates/capture", default-features = false }
 flagsight-flow = { path = "crates/flow" }
+flagsight-detect = { path = "crates/detect" }
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -26,6 +28,8 @@ flate2 = "1"
 md-5 = "0.10"
 pcap = "2"
 ctrlc = "3"
+regex = "1"
+serde_norway = "0.9"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
