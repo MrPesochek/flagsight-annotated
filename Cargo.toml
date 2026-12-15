@@ -4,6 +4,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/infrastructure",
+    "apps/flagsight",
 ]
 
 [workspace.package]
@@ -17,6 +18,8 @@ flagsight-domain = { path = "crates/domain" }
 flagsight-application = { path = "crates/application" }
 flagsight-infrastructure = { path = "crates/infrastructure" }
 thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
