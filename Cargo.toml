@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/domain",
     "crates/application",
+    "crates/infrastructure",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ license = "MIT"
 [workspace.dependencies]
 flagsight-domain = { path = "crates/domain" }
 flagsight-application = { path = "crates/application" }
+flagsight-infrastructure = { path = "crates/infrastructure" }
 thiserror = "2"
 
 [workspace.lints.rust]
