@@ -72,7 +72,7 @@ pub fn analyze(
 
         let stats = pipeline::run(source, config, clock, |flow| {
             if job_tx.send(flow).is_err() {
-                eprintln!("warning: analysis workers stopped");
+                eprintln!("warning: analysis workers stopped, flow dropped");
             }
         });
         drop(job_tx);
@@ -89,24 +89,25 @@ fn worker(
     engine: &SharedEngine,
     clients: &Mutex<ClientTracker>,
 ) {
+    let mut output_gone = false;
     loop {
         let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
         let Ok(flow) = job else {
             return;
         };
+        if output_gone {
+            continue;
+        }
         let engine = Arc::clone(&engine.read().unwrap_or_else(PoisonError::into_inner));
         let alerts = engine.analyze(&flow, clients).alerts;
         let summary = FlowSummary::from_flow(&flow);
-        if results
+        output_gone = results
             .send(FlowResult {
                 flow,
                 summary,
                 alerts,
             })
-            .is_err()
-        {
-            return;
-        }
+            .is_err();
     }
 }
 

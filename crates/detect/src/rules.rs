@@ -79,7 +79,7 @@ pub enum Literal {
     Bool(bool),
     Num(f64),
     Text(String),
-    List(Vec<String>),
+    List(Vec<Literal>),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -318,9 +318,7 @@ fn compare(actual: &Value<'_>, op: Op, expected: &Literal, regex: Option<&Regex>
             (Some(a), Some(re)) => re.is_match(a),
             _ => false,
         },
-        (Op::In, Literal::List(items)) => actual
-            .as_text()
-            .is_some_and(|a| items.iter().any(|i| i == a)),
+        (Op::In, Literal::List(items)) => items.iter().any(|item| equals(actual, item)),
         _ => false,
     }
 }
@@ -355,6 +353,8 @@ rules:
       all:
         - { feature: http.user_agent, op: contains, value: "python" }
         - not: { feature: http.method, op: in, value: [GET, POST] }
+  - name: ports
+    when: { feature: net.server_port, op: in, value: [80, 8080] }
 "#;
 
     fn features(pairs: &[(&'static str, Value<'static>)]) -> FeatureSet<'static> {
@@ -369,7 +369,7 @@ rules:
     fn parses_and_evaluates_nested_conditions() {
         let rules = RuleSet::from_yaml(YAML).unwrap();
         assert_eq!(rules.flag_regex, "FLAG\\{[a-z]+\\}");
-        assert_eq!(rules.rules.len(), 2);
+        assert_eq!(rules.rules.len(), 3);
         assert!(rules.rules[0].ban);
 
         let fs = features(&[("content.sql_keywords", Value::from(3usize))]);
@@ -382,6 +382,14 @@ rules:
         ]);
         let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["odd-client"]);
+    }
+
+    #[test]
+    fn in_accepts_numbers() {
+        let rules = RuleSet::from_yaml(YAML).unwrap();
+        let fs = features(&[("net.server_port", Value::from(8080u16))]);
+        let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ports"]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use flagsight_flow::{AppProto, Direction, Flow, HttpExchange, L4, http_exchanges};
 use flagsight_proto::Timestamp;
@@ -136,21 +137,30 @@ impl Extractor {
         self.flag.find_iter(bytes).count()
     }
 
-    pub fn extract<'a>(&self, flow: &'a Flow, clients: &mut ClientTracker) -> Vec<Subject<'a>> {
+    pub fn extract<'a>(&self, flow: &'a Flow, clients: &Mutex<ClientTracker>) -> Vec<Subject<'a>> {
         let client = flow.client.ip.to_string();
-        clients.record_flow(&client, flow.first_seen);
+        lock(clients).record_flow(&client, flow.first_seen);
         let mut base = FeatureSet::default();
         net_features(flow, &mut base);
 
-        match (flow.l4, flow.app_proto()) {
-            (L4::Tcp, AppProto::Http) => http_exchanges(flow)
+        let exchanges = if flow.l4 == L4::Tcp && flow.app_proto() == AppProto::Http {
+            http_exchanges(flow)
+        } else {
+            Vec::new()
+        };
+        if !exchanges.is_empty() {
+            return exchanges
                 .into_iter()
                 .map(|ex| {
-                    let status = ex.response.as_ref().map(|r| r.status);
-                    let snap =
-                        clients.record_request(&client, ex.request_ts, ex.request.path(), status);
                     let mut fs = base.clone();
                     self.http_features(&ex, &mut fs);
+                    let status = ex.response.as_ref().map(|r| r.status);
+                    let snap = lock(clients).record_request(
+                        &client,
+                        ex.request_ts,
+                        ex.request.path(),
+                        status,
+                    );
                     client_features(snap, &mut fs);
                     Subject {
                         kind: SubjectKind::Http { index: ex.index },
@@ -159,40 +169,37 @@ impl Extractor {
                         exchange: Some(ex),
                     }
                 })
-                .collect(),
-            (L4::Tcp, _) => {
-                let mut fs = base;
+                .collect();
+        }
+
+        let mut fs = base;
+        let kind = match flow.l4 {
+            L4::Tcp => {
                 let up = flow.stream(Direction::ToServer);
                 let down = flow.stream(Direction::ToClient);
                 self.content_features(&String::from_utf8_lossy(up), up, &mut fs);
                 fs.set("flag.in_request", self.count_flags(up));
                 fs.set("flag.in_response", self.count_flags(down));
-                client_features(clients.snapshot(&client), &mut fs);
-                vec![Subject {
-                    kind: SubjectKind::Stream,
-                    ts: flow.first_seen,
-                    features: fs,
-                    exchange: None,
-                }]
+                SubjectKind::Stream
             }
-            (L4::Udp, app) => {
-                let mut fs = base;
+            L4::Udp => {
                 let (up, down) = datagram_bytes(flow);
                 self.content_features(&String::from_utf8_lossy(&up), &up, &mut fs);
                 fs.set("flag.in_request", self.count_flags(&up));
                 fs.set("flag.in_response", self.count_flags(&down));
-                if app == AppProto::Dns {
+                if flow.app_proto() == AppProto::Dns {
                     dns_features(flow, &mut fs);
                 }
-                client_features(clients.snapshot(&client), &mut fs);
-                vec![Subject {
-                    kind: SubjectKind::Datagrams,
-                    ts: flow.first_seen,
-                    features: fs,
-                    exchange: None,
-                }]
+                SubjectKind::Datagrams
             }
-        }
+        };
+        client_features(lock(clients).snapshot(&client), &mut fs);
+        vec![Subject {
+            kind,
+            ts: flow.first_seen,
+            features: fs,
+            exchange: None,
+        }]
     }
 
     fn http_features<'a>(&self, ex: &HttpExchange<'a>, fs: &mut FeatureSet<'a>) {
@@ -265,6 +272,8 @@ impl Extractor {
             }
             None => {
                 fs.set("http.status", 0u16);
+                fs.set("http.status_class", 0u16);
+                fs.set("http.response_len", 0usize);
                 fs.set("flag.in_response", 0usize);
             }
         }
@@ -306,6 +315,10 @@ impl Extractor {
                 .count(),
         );
     }
+}
+
+fn lock(clients: &Mutex<ClientTracker>) -> MutexGuard<'_, ClientTracker> {
+    clients.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn net_features(flow: &Flow, fs: &mut FeatureSet<'_>) {

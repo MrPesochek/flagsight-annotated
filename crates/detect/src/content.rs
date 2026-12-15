@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
-pub const SQL_KEYWORDS: [&str; 14] = [
+pub const SQL_KEYWORDS: [&str; 15] = [
     "union",
+    "'='",
     "select",
     "sleep(",
     "benchmark(",
@@ -43,7 +44,7 @@ pub const TEMPLATE_KEYWORDS: [&str; 9] = [
     "config.",
     "<%",
 ];
-pub const TRAVERSAL_KEYWORDS: [&str; 5] = ["../", "..\\", "..%2f", "%2e%2e", "/proc/self"];
+pub const TRAVERSAL_KEYWORDS: [&str; 5] = ["../", "..\\", "..;/", "/etc/passwd", "/proc/self"];
 const SPECIAL_CHARS: &[u8] = b"<>'\"`;|&$(){}[]\\";
 
 pub fn entropy(bytes: &[u8]) -> f64 {

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use flagsight_flow::Flow;
 use regex::bytes::Regex;
@@ -52,8 +52,7 @@ impl Engine {
     }
 
     pub fn extract<'a>(&self, flow: &'a Flow, clients: &Mutex<ClientTracker>) -> Vec<Subject<'a>> {
-        let mut tracker = clients.lock().unwrap_or_else(PoisonError::into_inner);
-        self.extractor.extract(flow, &mut tracker)
+        self.extractor.extract(flow, clients)
     }
 
     pub fn analyze<'a>(&self, flow: &'a Flow, clients: &Mutex<ClientTracker>) -> Analysis<'a> {

@@ -17,18 +17,26 @@ impl FlagLeak {
     }
 
     fn leaked<'a>(&self, flow: &'a Flow, subject: &'a Subject<'_>) -> Vec<String> {
-        let response: Cow<'a, [u8]> = match &subject.exchange {
-            Some(ex) => match &ex.response {
-                Some(resp) => resp.decoded_body(),
-                None => return Vec::new(),
-            },
-            None => Cow::Borrowed(flow.stream(Direction::ToClient)),
-        };
-        let mut flags: Vec<String> = self
-            .flag
-            .find_iter(&response)
+        let mut parts: Vec<Cow<'a, [u8]>> = Vec::new();
+        match &subject.exchange {
+            Some(ex) => {
+                if let Some(resp) = &ex.response {
+                    parts.extend(
+                        resp.headers
+                            .iter()
+                            .map(|h| Cow::Borrowed(h.value.as_bytes())),
+                    );
+                    parts.push(resp.decoded_body());
+                }
+            }
+            None => parts.push(Cow::Borrowed(flow.stream(Direction::ToClient))),
+        }
+        let mut flags: Vec<String> = parts
+            .iter()
+            .flat_map(|part| self.flag.find_iter(part))
             .map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned())
             .collect();
+        flags.sort();
         flags.dedup();
         flags
     }

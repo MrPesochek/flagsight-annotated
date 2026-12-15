@@ -141,7 +141,7 @@ pub struct LiveArgs {
     pub filter: Option<String>,
     #[arg(long)]
     pub port: Option<u16>,
-    #[arg(long, help = "Print flows as JSON lines instead of alerts")]
+    #[arg(long, help = "Print alerts as JSON lines")]
     pub json: bool,
     #[arg(long, help = "Write a JSON report on exit")]
     pub report: Option<PathBuf>,

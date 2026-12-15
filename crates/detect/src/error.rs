@@ -2,12 +2,12 @@ use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
-    #[error("cannot read {path}: {source}")]
+    #[error("cannot read {path}")]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("invalid YAML: {0}")]
+    #[error("invalid YAML in rules file")]
     Yaml(#[from] serde_norway::Error),
     #[error("invalid flag_regex: {0}")]
     FlagRegex(regex::Error),

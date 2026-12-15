@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use flagsight_proto::Timestamp;
 
+const MAX_PATHS: usize = 4096;
+
 #[derive(Debug, Clone, Default)]
 struct ClientStats {
     flows: u64,
@@ -46,7 +48,7 @@ impl ClientTracker {
         if status.is_some_and(|s| s >= 400) {
             stats.errors += 1;
         }
-        if !stats.paths.contains(path) {
+        if stats.paths.len() < MAX_PATHS && !stats.paths.contains(path) {
             stats.paths.insert(path.to_string());
         }
         stats.first.get_or_insert(ts);
