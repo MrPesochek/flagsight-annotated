@@ -1,0 +1,16 @@
+# Доменный слой. Зависит только от thiserror — ни файлов, ни сети, ни clap.
+
+[package]
+name = "flagsight-domain"
+description = "Core types of flagsight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+# Подключаем общие линты из корня. Без этой строчки workspace.lints на крейт не действуют.
+[lints]
+workspace = true

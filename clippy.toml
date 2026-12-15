@@ -1,0 +1,5 @@
+# Настройки clippy. В тестах unwrap/expect разрешены: если тест упал с паникой — это и есть провал
+# теста, так принято.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

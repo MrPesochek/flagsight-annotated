@@ -7,3 +7,21 @@
 лекции и лонгриды курса и вопросы к защите с ответами.
 
 Каждый этап приходит отдельным pull request'ом.
+
+---
+
+# flagsight
+
+Traffic analyzer for Attack-Defense CTF games.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+## Run
+
+```sh
+cargo run -- info dump.pcap
+```
