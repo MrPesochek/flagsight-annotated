@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 flagsight-proto.workspace = true
 flagsight-flow.workspace = true
+flagsight-profile.workspace = true
 thiserror.workspace = true
 regex.workspace = true
 serde.workspace = true

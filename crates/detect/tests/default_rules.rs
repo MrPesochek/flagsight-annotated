@@ -84,3 +84,30 @@ fn game_attacks_are_detected() {
         .count();
     assert_eq!(leaks, 13);
 }
+
+#[test]
+fn checker_reads_are_not_leaks_with_baseline() {
+    let flows = flows("game.pcap");
+    let flag = regex::bytes::Regex::new("[A-Z0-9]{31}=").unwrap();
+    let until = flagsight_proto::Timestamp::from_parts(1_765_000_000 + 120, 0);
+    let baseline = flagsight_profile::Learner::new(flag, Some(until), []).learn(&flows);
+    let engine = Engine::new(RuleSet::load(&root().join("rules.yaml")).unwrap())
+        .unwrap()
+        .with_baseline(baseline);
+    let clients = Mutex::new(ClientTracker::default());
+    let alerts: Vec<_> = flows
+        .iter()
+        .flat_map(|f| engine.analyze(f, &clients).alerts)
+        .collect();
+    let leaks: Vec<_> = alerts
+        .iter()
+        .filter(|a| a.rule == "flag-in-response")
+        .collect();
+    assert_eq!(leaks.len(), 4);
+    assert!(leaks.iter().all(|a| a.client.starts_with("10.60.")));
+    let to_checker = alerts
+        .iter()
+        .filter(|a| a.rule == "flag-to-checker")
+        .count();
+    assert_eq!(to_checker, 9);
+}

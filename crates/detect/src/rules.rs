@@ -110,6 +110,8 @@ pub struct RuleSpec {
     pub description: String,
     #[serde(default)]
     pub ban: bool,
+    #[serde(default)]
+    pub signature: Option<String>,
     pub when: ConditionSpec,
 }
 
@@ -144,6 +146,7 @@ pub struct Rule {
     pub severity: Severity,
     pub description: String,
     pub ban: bool,
+    pub signature: Option<String>,
     condition: Condition,
 }
 
@@ -192,6 +195,7 @@ impl RuleSet {
                 severity: spec.severity,
                 description: spec.description,
                 ban: spec.ban,
+                signature: spec.signature,
                 condition,
             });
         }
@@ -204,6 +208,10 @@ impl RuleSet {
         } else {
             Err(RuleError::Invalid(problems))
         }
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Rule> {
+        self.rules.iter().find(|r| r.name == name)
     }
 
     pub fn matching<'r>(&'r self, features: &FeatureSet<'_>) -> impl Iterator<Item = &'r Rule> {

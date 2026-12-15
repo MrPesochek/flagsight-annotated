@@ -55,7 +55,19 @@ impl Detector for FlagLeak {
         if flags.is_empty() {
             return;
         }
-        out.push(
+        let to_checker = subject
+            .features
+            .get("fp.is_checker")
+            .is_some_and(|v| v.is_truthy());
+        let alert = if to_checker {
+            Alert::new(flow, subject, self.name(), "flag-to-checker")
+                .severity(Severity::Info)
+                .message(format!(
+                    "checker {} read {} flag(s)",
+                    flow.client.ip,
+                    flags.len()
+                ))
+        } else {
             Alert::new(flow, subject, self.name(), "flag-in-response")
                 .severity(Severity::Critical)
                 .message(format!(
@@ -63,7 +75,8 @@ impl Detector for FlagLeak {
                     flags.len(),
                     flow.client.ip,
                     flags.join(", ")
-                )),
-        );
+                ))
+        };
+        out.push(alert);
     }
 }

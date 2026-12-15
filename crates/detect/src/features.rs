@@ -1,10 +1,12 @@
 use std::borrow::Cow;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use flagsight_flow::{AppProto, Direction, Flow, HttpExchange, L4, http_exchanges};
+use flagsight_profile::fingerprint::{header_case, header_order};
+use flagsight_profile::{Baseline, Fingerprint, Verdict};
 use flagsight_proto::Timestamp;
 use flagsight_proto::dns::DnsMessage;
-use flagsight_proto::http::{Header, HttpRequest};
+use flagsight_proto::http::HttpRequest;
 use regex::bytes::Regex;
 use serde::Serialize;
 
@@ -71,6 +73,9 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "client.distinct_paths",
     "client.error_ratio",
     "client.rate_per_min",
+    "fp.id",
+    "fp.checker_score",
+    "fp.is_checker",
 ];
 
 const STANDARD_HEADERS: &[&str] = &[
@@ -122,11 +127,19 @@ pub struct Subject<'a> {
 
 pub struct Extractor {
     flag: Regex,
+    baseline: Option<Arc<Baseline>>,
 }
 
 impl Extractor {
     pub fn new(flag: Regex) -> Self {
-        Self { flag }
+        Self {
+            flag,
+            baseline: None,
+        }
+    }
+
+    pub fn set_baseline(&mut self, baseline: Arc<Baseline>) {
+        self.baseline = Some(baseline);
     }
 
     pub fn flag_regex(&self) -> &Regex {
@@ -142,6 +155,7 @@ impl Extractor {
         lock(clients).record_flow(&client, flow.first_seen);
         let mut base = FeatureSet::default();
         net_features(flow, &mut base);
+        self.fingerprint_features(flow, &mut base);
 
         let exchanges = if flow.l4 == L4::Tcp && flow.app_proto() == AppProto::Http {
             http_exchanges(flow)
@@ -200,6 +214,17 @@ impl Extractor {
             features: fs,
             exchange: None,
         }]
+    }
+
+    fn fingerprint_features(&self, flow: &Flow, fs: &mut FeatureSet<'_>) {
+        let fingerprint = Fingerprint::from_flow(flow);
+        let verdict = self
+            .baseline
+            .as_ref()
+            .map_or(Verdict::Unknown { best: 0.0 }, |b| b.classify(&fingerprint));
+        fs.set("fp.id", fingerprint.id());
+        fs.set("fp.checker_score", verdict.score());
+        fs.set("fp.is_checker", verdict.is_checker());
     }
 
     fn http_features<'a>(&self, ex: &HttpExchange<'a>, fs: &mut FeatureSet<'a>) {
@@ -381,32 +406,6 @@ fn datagram_bytes(flow: &Flow) -> (Vec<u8>, Vec<u8>) {
     (up, down)
 }
 
-pub fn header_order(headers: &[Header<'_>]) -> String {
-    headers
-        .iter()
-        .map(|h| h.name.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-pub fn header_case(headers: &[Header<'_>]) -> &'static str {
-    let is_lower = |name: &str| !name.chars().any(|c| c.is_ascii_uppercase());
-    let is_canonical = |name: &str| {
-        name.split('-').all(|part| {
-            let mut chars = part.chars();
-            chars.next().is_none_or(|c| c.is_ascii_uppercase())
-                && chars.all(|c| !c.is_ascii_uppercase())
-        })
-    };
-    if headers.iter().all(|h| is_lower(h.name)) {
-        "lower"
-    } else if headers.iter().all(|h| is_canonical(h.name)) {
-        "canonical"
-    } else {
-        "mixed"
-    }
-}
-
 fn params<'a>(req: &HttpRequest<'a>, content_type: &str) -> Vec<Cow<'a, str>> {
     let mut values: Vec<Cow<'a, str>> = req
         .query()
@@ -458,21 +457,6 @@ fn content_type_mismatch(content_type: &str, body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn headers(names: &[&'static str]) -> Vec<Header<'static>> {
-        names
-            .iter()
-            .map(|n| Header { name: n, value: "" })
-            .collect()
-    }
-
-    #[test]
-    fn header_case_classification() {
-        assert_eq!(header_case(&headers(&["host", "user-agent"])), "lower");
-        assert_eq!(header_case(&headers(&["Host", "User-Agent"])), "canonical");
-        assert_eq!(header_case(&headers(&["Host", "user-agent"])), "mixed");
-        assert_eq!(header_order(&headers(&["Host", "Accept"])), "host,accept");
-    }
 
     #[test]
     fn mismatch_detection() {

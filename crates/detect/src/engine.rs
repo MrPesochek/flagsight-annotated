@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use flagsight_flow::Flow;
+use flagsight_profile::Baseline;
 use regex::bytes::Regex;
 
 use crate::clients::ClientTracker;
@@ -36,6 +37,11 @@ impl Engine {
             detectors,
             rules,
         })
+    }
+
+    pub fn with_baseline(mut self, baseline: Baseline) -> Self {
+        self.extractor.set_baseline(Arc::new(baseline));
+        self
     }
 
     pub fn with_detector(mut self, detector: Box<dyn Detector>) -> Self {
