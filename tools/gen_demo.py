@@ -206,7 +206,7 @@ def game(path):
     a.close()
 
     t = t0 + 210
-    s = Http(p, "10.60.6.2", 52000, t, 61, 29200, ATTACKER_OPTS, attacker_headers)
+    s = Http(p, "10.60.6.2", 52000, t, 59, 64240, ATTACKER_OPTS, ["User-Agent: curl/8.5.0", "Accept: */*"])
     q = "q=x%27%20union%20select%20text,1%20from%20notes--"
     s.call("GET", f"/search?{q}", resp(f'[{{"text":"{notes[103]}"}}]'.encode()))
     s.close()
