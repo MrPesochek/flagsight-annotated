@@ -1,17 +1,21 @@
 mod analysis;
+mod ban;
+mod chains;
 mod cli;
+mod learn;
 mod output;
 mod pipeline;
 mod report;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use flagsight_capture::open_file;
 use flagsight_proto::{Transport, decode};
 
+use flagsight_chain::{ChainConfig, attack_chains};
 use flagsight_detect::{Alert, ClientTracker, Severity, SubjectKind};
 
 use crate::analysis::SharedEngine;
@@ -29,6 +33,9 @@ fn main() -> anyhow::Result<()> {
         Command::Show(args) => show(args),
         Command::Packets(args) => packets(args),
         Command::Analyze(args) => analyze(args),
+        Command::Learn(args) => learn::run(args),
+        Command::Chain(args) => chains::run(args),
+        Command::Ban(args) => ban::run(args),
         Command::Inspect(args) => inspect(args),
         Command::Live(args) => live(args),
         Command::Interfaces => interfaces(),
@@ -89,7 +96,11 @@ fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
         open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
     let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
     let min = Severity::from(args.min_severity);
-    let mut collector = Collector::default();
+    let mut collector = if args.chains {
+        Collector::keeping_flows()
+    } else {
+        Collector::default()
+    };
     let stats = analysis::analyze(
         source,
         pipeline::flow_config(&args.table),
@@ -104,11 +115,38 @@ fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
     collector.sort();
     output::print_alert_summary(&collector);
     output::print_stats(&stats, collector.flows.len());
+    let chains = if args.chains {
+        let flag = regex::bytes::Regex::new(&engine_flag(&engine))?;
+        let baseline = analysis::load_baseline(&args.rules)?;
+        let chains = attack_chains(
+            &collector.raw_flows,
+            &flag,
+            baseline.as_ref(),
+            &ChainConfig::default(),
+            2048,
+        );
+        println!();
+        for (n, chain) in chains.iter().enumerate() {
+            chains::print_chain(n + 1, chain, false);
+        }
+        chains
+    } else {
+        Vec::new()
+    };
     if let Some(path) = &args.report {
-        report::write(path, &stats, &collector)?;
+        report::write(path, &stats, &collector, &chains)?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())
+}
+
+fn engine_flag(engine: &SharedEngine) -> String {
+    engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rules()
+        .flag_regex
+        .clone()
 }
 
 fn emit_alerts(alerts: &[Alert], min: Severity, json: bool) {
@@ -241,12 +279,8 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     ctrlc::set_handler(move || handler_stop.store(true, Ordering::Relaxed))?;
 
     let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
-    let reloader = analysis::spawn_reloader(
-        args.rules.rules.clone(),
-        args.rules.flag_regex.clone(),
-        Arc::clone(&engine),
-        Arc::clone(&stop),
-    );
+    let reloader =
+        analysis::spawn_reloader(args.rules.clone(), Arc::clone(&engine), Arc::clone(&stop));
     let capture = LiveCapture::open(&args.interface, args.filter.as_deref(), Arc::clone(&stop))
         .with_context(|| format!("cannot capture on {}", args.interface))?;
     eprintln!("capturing on {}, press Ctrl-C to stop", args.interface);
@@ -275,7 +309,7 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     output::print_alert_summary(&collector);
     output::print_stats(&stats, collector.flows.len());
     if let Some(path) = &args.report {
-        report::write(path, &stats, &collector)?;
+        report::write(path, &stats, &collector, &[])?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())

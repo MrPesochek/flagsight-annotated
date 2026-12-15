@@ -9,6 +9,7 @@ use anyhow::Context;
 use flagsight_capture::PacketSource;
 use flagsight_detect::{Alert, ClientTracker, Engine, RuleSet};
 use flagsight_flow::{Flow, FlowConfig};
+use flagsight_profile::Baseline;
 
 use crate::cli::RulesArgs;
 use crate::output::FlowSummary;
@@ -39,7 +40,18 @@ pub fn load_engine(args: &RulesArgs) -> anyhow::Result<Engine> {
     if let Some(regex) = &args.flag_regex {
         rules.flag_regex = regex.clone();
     }
-    Ok(Engine::new(rules)?)
+    let engine = Engine::new(rules)?;
+    Ok(match load_baseline(args)? {
+        Some(baseline) => engine.with_baseline(baseline),
+        None => engine,
+    })
+}
+
+pub fn load_baseline(args: &RulesArgs) -> anyhow::Result<Option<Baseline>> {
+    args.baseline
+        .as_deref()
+        .map(|path| Baseline::load(path).with_context(|| "cannot load checker baseline"))
+        .transpose()
 }
 
 pub fn worker_count(requested: Option<usize>) -> usize {
@@ -112,30 +124,28 @@ fn worker(
 }
 
 pub fn spawn_reloader(
-    path: PathBuf,
-    args_flag: Option<String>,
+    args: RulesArgs,
     engine: SharedEngine,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let mut last: Option<SystemTime> = modified(&path);
+        let mut last: Option<SystemTime> = modified(&args.rules);
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(RELOAD_CHECK);
-            let current = modified(&path);
+            let current = modified(&args.rules);
             if current == last {
                 continue;
             }
             last = current;
-            let args = RulesArgs {
-                rules: path.clone(),
-                flag_regex: args_flag.clone(),
-            };
             match load_engine(&args) {
                 Ok(new) => {
                     let count = new.rules().rules.len();
                     *engine.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new);
-                    eprintln!("rules reloaded: {count} rules from {}", path.display());
+                    eprintln!(
+                        "rules reloaded: {count} rules from {}",
+                        args.rules.display()
+                    );
                 }
                 Err(e) => eprintln!("rules not reloaded, keeping the old ones: {e:#}"),
             }

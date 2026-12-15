@@ -19,12 +19,15 @@ pub enum Command {
     Show(ShowArgs),
     Packets(PacketsArgs),
     Analyze(AnalyzeArgs),
+    Learn(LearnArgs),
+    Chain(ChainArgs),
+    Ban(BanArgs),
     Inspect(InspectArgs),
     Live(LiveArgs),
     Interfaces,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct RulesArgs {
     #[arg(
         long,
@@ -35,6 +38,8 @@ pub struct RulesArgs {
     pub rules: PathBuf,
     #[arg(long, help = "Override flag_regex from the rules file")]
     pub flag_regex: Option<String>,
+    #[arg(long, short = 'b', help = "Checker baseline made by `flagsight learn`")]
+    pub baseline: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -46,6 +51,8 @@ pub struct AnalyzeArgs {
     pub min_severity: MinSeverity,
     #[arg(long, help = "Analysis threads (default: number of CPUs, max 8)")]
     pub workers: Option<usize>,
+    #[arg(long, help = "Rebuild attack chains for flag leaks")]
+    pub chains: bool,
     #[command(flatten)]
     pub rules: RulesArgs,
     #[command(flatten)]
@@ -149,6 +156,69 @@ pub struct LiveArgs {
     pub min_severity: MinSeverity,
     #[arg(long)]
     pub workers: Option<usize>,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct LearnArgs {
+    pub pcap: PathBuf,
+    #[arg(long, help = "Learn only from the first N seconds of the capture")]
+    pub until: Option<u64>,
+    #[arg(long = "checker-ip", help = "Known checker address (repeatable)")]
+    pub checker_ips: Vec<std::net::IpAddr>,
+    #[arg(long, default_value_t = flagsight_profile::baseline::DEFAULT_THRESHOLD)]
+    pub threshold: f64,
+    #[arg(long, short = 'o', default_value = "checker.json")]
+    pub output: PathBuf,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ChainArgs {
+    pub pcap: PathBuf,
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = "Idle gap in seconds that splits sessions"
+    )]
+    pub idle_gap: u64,
+    #[arg(long, help = "Print full requests and responses")]
+    pub full: bool,
+    #[arg(long, default_value_t = 2048)]
+    pub max_body: usize,
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BanFormat {
+    Nftables,
+    Iptables,
+}
+
+#[derive(Debug, Args)]
+pub struct BanArgs {
+    pub pcap: PathBuf,
+    #[arg(long, value_enum, default_value_t = BanFormat::Nftables)]
+    pub format: BanFormat,
+    #[arg(long, help = "Also ban on any critical flag leak")]
+    pub leaks: bool,
+    #[arg(
+        long,
+        short = 'o',
+        help = "Write the script to a file instead of stdout"
+    )]
+    pub output: Option<PathBuf>,
     #[command(flatten)]
     pub rules: RulesArgs,
     #[command(flatten)]

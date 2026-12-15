@@ -140,3 +140,18 @@ pub fn run(
     }
     Ok(stats)
 }
+
+pub fn collect_flows(
+    path: &std::path::Path,
+    args: &TableArgs,
+) -> anyhow::Result<(Vec<Flow>, Stats)> {
+    let source = flagsight_capture::open_file(path)
+        .map_err(anyhow::Error::from)
+        .map_err(|e| e.context(format!("cannot open {}", path.display())))?;
+    let mut flows = Vec::new();
+    let stats = run(source, flow_config(args), Clock::Capture, |flow| {
+        flows.push(flow)
+    })?;
+    flows.sort_by_key(|f| f.id);
+    Ok((flows, stats))
+}
