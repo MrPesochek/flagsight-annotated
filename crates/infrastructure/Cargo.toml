@@ -1,0 +1,17 @@
+# Инфраструктура: всё, что трогает внешний мир (файлы, позже — сеть и libpcap). Зависит от
+# application, чтобы реализовать его трейты.
+
+[package]
+name = "flagsight-infrastructure"
+description = "Filesystem and network adapters of flagsight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flagsight-application.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

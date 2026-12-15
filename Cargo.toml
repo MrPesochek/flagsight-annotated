@@ -11,6 +11,7 @@ resolver = "3"
 members = [
     "crates/domain",
     "crates/application",
+    "crates/infrastructure",
 ]
 
 # Общие поля пакетов. В каждом крейте пишем `edition.workspace = true` и т.п., чтобы не дублировать.
@@ -27,6 +28,7 @@ license = "MIT"
 [workspace.dependencies]
 flagsight-domain = { path = "crates/domain" }
 flagsight-application = { path = "crates/application" }
+flagsight-infrastructure = { path = "crates/infrastructure" }
 # thiserror — для библиотек: генерирует Display и std::error::Error для нашего enum ошибок.
 thiserror = "2"
 
