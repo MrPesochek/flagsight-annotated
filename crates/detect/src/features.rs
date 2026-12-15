@@ -27,6 +27,10 @@
 //! 8; лонгрид 01 «Искусство Zero-copy»).
 
 use std::borrow::Cow;
+// Mutex с трекером клиентов приходит сюда по ссылке; MutexGuard — «пропуск» к данным, пока он жив,
+// блокировка удерживается; PoisonError нужен для обработки «отравленного» мьютекса (см. `lock`
+// внизу файла).
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use flagsight_flow::{AppProto, Direction, Flow, HttpExchange, L4, http_exchanges};
 use flagsight_proto::Timestamp;
@@ -185,35 +189,61 @@ impl Extractor {
 
     // Главная функция модуля. Сигнатура связывает времена жизни явно: результат живёт не дольше
     // `flow` (`'a`), но не привязан ни к `&self`, ни к `clients` — их заимствования кончаются при
-    // возврате. Трекер клиентов приходит как `&mut`: извлечение меняет статистику.
-    pub fn extract<'a>(&self, flow: &'a Flow, clients: &mut ClientTracker) -> Vec<Subject<'a>> {
+    // возврате.
+    //
+    // Трекер клиентов приходит как `&Mutex<ClientTracker>`, а не как `&mut ClientTracker`. С `&mut`
+    // вызывающий был бы обязан захватить блокировку до вызова и держать её до возврата — то есть на
+    // всё время разбора HTTP, распаковки gzip и поиска по содержимому. Тогда потоки-анализаторы
+    // выполняли бы самую тяжёлую часть работы строго по очереди, и от пула не было бы толку. Получив
+    // сам мьютекс, функция захватывает его только там, где действительно трогает статистику:
+    // каждое `lock(clients).метод(..)` — отдельный короткий захват. Guard здесь — временное
+    // значение, оно уничтожается в конце оператора (на `;`), и блокировка сразу отпускается.
+    pub fn extract<'a>(&self, flow: &'a Flow, clients: &Mutex<ClientTracker>) -> Vec<Subject<'a>> {
         // Клиент определяется по IP-адресу без порта.
         let client = flow.client.ip.to_string();
-        clients.record_flow(&client, flow.first_seen);
+        lock(clients).record_flow(&client, flow.first_seen);
         // Сетевые признаки одинаковы для всех объектов одного соединения — считаем их один раз.
         let mut base = FeatureSet::default();
         net_features(flow, &mut base);
 
-        // match по кортежу (транспорт, прикладной протокол): три ветки покрывают все сочетания,
-        // компилятор это проверяет.
-        match (flow.l4, flow.app_proto()) {
-            // HTTP: по объекту на каждый обмен. `http_exchanges` (этап 1) возвращает обмены,
-            // заимствующие данные потока.
-            (L4::Tcp, AppProto::Http) => http_exchanges(flow)
+        // HTTP-обмены есть только у TCP-потока, опознанного как HTTP. `http_exchanges` (этап 1)
+        // возвращает обмены, заимствующие данные потока. Список может оказаться пустым, хотя поток
+        // и похож на HTTP: например, запрос оборван или испорчен так, что не разобрался.
+        let exchanges = if flow.l4 == L4::Tcp && flow.app_proto() == AppProto::Http {
+            http_exchanges(flow)
+        } else {
+            Vec::new()
+        };
+        // HTTP: по объекту на каждый обмен. Если же обменов нет, код идёт дальше и разбирает поток
+        // как сырой TCP. Раньше такой «HTTP без обменов» не давал ни одного объекта анализа, и флаг
+        // в нём проходил незамеченным — достаточно было послать сервису намеренно кривой запрос.
+        if !exchanges.is_empty() {
+            return exchanges
                 .into_iter()
                 .map(|ex| {
-                    let status = ex.response.as_ref().map(|r| r.status);
-                    // Статистика клиента обновляется в порядке запросов, и снимок берётся сразу
-                    // после: первый запрос клиента увидит `client.requests = 1`, второй — 2 и так
-                    // далее.
-                    let snap =
-                        clients.record_request(&client, ex.request_ts, ex.request.path(), status);
                     // Копия общих сетевых признаков для этого обмена. Клонирование дешёвое: числа
                     // копируются, а заимствованный текст (Cow::Borrowed) копируется как ссылка;
                     // выделение памяти происходит только для немногих владеющих строк (например,
                     // `net.client_options`).
                     let mut fs = base.clone();
                     self.http_features(&ex, &mut fs);
+                    let status = ex.response.as_ref().map(|r| r.status);
+                    // Статистика клиента обновляется в порядке запросов, и снимок берётся сразу
+                    // после: первый запрос клиента увидит `client.requests = 1`, второй — 2 и так
+                    // далее. Блокировка берётся здесь, ПОСЛЕ тяжёлого `http_features`, и только на
+                    // этот один оператор; обратно возвращается снимок (Copy), а не ссылка внутрь
+                    // трекера, поэтому guard можно сразу отпустить.
+                    //
+                    // Цена коротких захватов: между двумя запросами одного соединения в трекер
+                    // может вклиниться другой поток с запросом того же клиента. Счётчики от этого
+                    // не портятся (каждое обновление целиком под блокировкой), но снимок зависит от
+                    // порядка работы потоков — при `--workers 1` результат детерминирован.
+                    let snap = lock(clients).record_request(
+                        &client,
+                        ex.request_ts,
+                        ex.request.path(),
+                        status,
+                    );
                     client_features(snap, &mut fs);
                     Subject {
                         kind: SubjectKind::Http { index: ex.index },
@@ -224,12 +254,19 @@ impl Extractor {
                         exchange: Some(ex),
                     }
                 })
-                .collect(),
-            // TCP без HTTP (свой текстовый или бинарный протокол): один объект на поток; «запрос» —
-            // всё, что отправил клиент, «ответ» — всё, что отправил сервер.
-            (L4::Tcp, _) => {
-                // Здесь `base` больше не понадобится — перемещаем его без копии.
-                let mut fs = base;
+                .collect();
+        }
+
+        // Не HTTP (или HTTP, из которого не удалось выделить ни одного обмена): один объект на всё
+        // соединение. Здесь `base` больше не понадобится — перемещаем его без копии.
+        let mut fs = base;
+        // Ветки различаются только тем, откуда брать байты, и видом объекта; общий хвост (признаки
+        // клиента и сборка Subject) вынесен после match. match — выражение: его значение (вид
+        // объекта) попадает в `kind`.
+        let kind = match flow.l4 {
+            // TCP (свой текстовый или бинарный протокол): «запрос» — всё, что отправил клиент,
+            // «ответ» — всё, что отправил сервер.
+            L4::Tcp => {
                 let up = flow.stream(Direction::ToServer);
                 let down = flow.stream(Direction::ToClient);
                 // Байты клиента как текст: `from_utf8_lossy` возвращает Cow — для корректного UTF-8
@@ -237,33 +274,28 @@ impl Extractor {
                 self.content_features(&String::from_utf8_lossy(up), up, &mut fs);
                 fs.set("flag.in_request", self.count_flags(up));
                 fs.set("flag.in_response", self.count_flags(down));
-                client_features(clients.snapshot(&client), &mut fs);
-                vec![Subject {
-                    kind: SubjectKind::Stream,
-                    ts: flow.first_seen,
-                    features: fs,
-                    exchange: None,
-                }]
+                SubjectKind::Stream
             }
             // UDP: все датаграммы потока склеиваются по направлениям.
-            (L4::Udp, app) => {
-                let mut fs = base;
+            L4::Udp => {
                 let (up, down) = datagram_bytes(flow);
                 self.content_features(&String::from_utf8_lossy(&up), &up, &mut fs);
                 fs.set("flag.in_request", self.count_flags(&up));
                 fs.set("flag.in_response", self.count_flags(&down));
-                if app == AppProto::Dns {
+                if flow.app_proto() == AppProto::Dns {
                     dns_features(flow, &mut fs);
                 }
-                client_features(clients.snapshot(&client), &mut fs);
-                vec![Subject {
-                    kind: SubjectKind::Datagrams,
-                    ts: flow.first_seen,
-                    features: fs,
-                    exchange: None,
-                }]
+                SubjectKind::Datagrams
             }
-        }
+        };
+        // Снимок статистики клиента — ещё один короткий захват блокировки.
+        client_features(lock(clients).snapshot(&client), &mut fs);
+        vec![Subject {
+            kind,
+            ts: flow.first_seen,
+            features: fs,
+            exchange: None,
+        }]
     }
 
     // Признаки одного HTTP-обмена. Обратите внимание на сигнатуру: `ex: &HttpExchange<'a>` и `fs:
@@ -360,9 +392,14 @@ impl Extractor {
                     .sum();
                 fs.set("flag.in_response", self.count_flags(&body) + in_headers);
             }
-            // Без ответа статус равен 0, флагов в ответе нет.
+            // Без ответа статус, его класс и длина ответа равны 0, флагов в ответе нет. Признаки
+            // задаются явно во всех ветках: отсутствующий признак в правилах не совпадает никогда
+            // (даже в `!=`), и правило вида `http.status_class != 2` молча пропускало бы запросы,
+            // на которые сервис не ответил.
             None => {
                 fs.set("http.status", 0u16);
+                fs.set("http.status_class", 0u16);
+                fs.set("http.response_len", 0usize);
                 fs.set("flag.in_response", 0usize);
             }
         }
@@ -413,6 +450,19 @@ impl Extractor {
                 .count(),
         );
     }
+}
+
+// Захват блокировки трекера. `lock()` возвращает Result: Err означает, что мьютекс «отравлен»
+// (poisoned) — какой-то поток запаниковал, держа блокировку. По умолчанию принято делать `unwrap()`
+// и падать следом, но у нас `unwrap` запрещён линтером, да и причин падать нет: в трекере лежат
+// счётчики, и недописанное обновление одного клиента не ломает остальные. `PoisonError::into_inner`
+// достаёт guard из ошибки, и работа продолжается (лонгрид 09 «Что происходит после panic!»).
+//
+// Возвращается MutexGuard: пока он жив, блокировка удерживается; освобождается она автоматически
+// при его уничтожении (RAII, Drop). Вызов методов трекера через guard работает благодаря
+// Deref/DerefMut. `'_` в типе — время жизни заимствования мьютекса: guard не может пережить его.
+fn lock(clients: &Mutex<ClientTracker>) -> MutexGuard<'_, ClientTracker> {
+    clients.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Сетевые признаки соединения. Индекс 0 в массивах `[T; 2]` — направление «к серверу», 1 — «к

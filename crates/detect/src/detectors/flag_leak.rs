@@ -26,28 +26,45 @@ impl FlagLeak {
         Self { flag }
     }
 
-    // Достаёт сами флаги из ответа. Для HTTP — из декодированного тела (после снятия chunked/gzip),
-    // для остального TCP — из потока «к клиенту».
+    // Достаёт сами флаги из ответа. Для HTTP — из значений заголовков и из декодированного тела
+    // (после снятия chunked/gzip), для остального TCP — из потока «к клиенту». Искать нужно там же,
+    // где признак `flag.in_response` их считает (см. features.rs): иначе флаг, ушедший в
+    // `Set-Cookie`, был бы посчитан, но не найден, и срабатывания бы не было.
     //
-    // `Cow<'a, [u8]>` объединяет два источника разной природы: `decoded_body()` возвращает Cow
-    // (Owned, если пришлось распаковывать), а поток — это просто срез (Borrowed). Обе
+    // `Cow<'a, [u8]>` объединяет источники разной природы: `decoded_body()` возвращает Cow (Owned,
+    // если пришлось распаковывать), а заголовки и поток — это просто срезы (Borrowed). Обе
     // ссылки-аргумента помечены одним `'a`, чтобы результат мог заимствовать из любого из них.
     fn leaked<'a>(&self, flow: &'a Flow, subject: &'a Subject<'_>) -> Vec<String> {
-        let response: Cow<'a, [u8]> = match &subject.exchange {
-            Some(ex) => match &ex.response {
-                Some(resp) => resp.decoded_body(),
-                // HTTP-запрос без ответа: утечки быть не могло.
-                None => return Vec::new(),
-            },
-            None => Cow::Borrowed(flow.stream(Direction::ToClient)),
-        };
-        let mut flags: Vec<String> = self
-            .flag
-            .find_iter(&response)
+        // Куски ответа, в которых ищем флаг. Вектор может остаться пустым (HTTP-запрос без ответа:
+        // утечки быть не могло) — тогда и результат пуст.
+        let mut parts: Vec<Cow<'a, [u8]>> = Vec::new();
+        match &subject.exchange {
+            Some(ex) => {
+                if let Some(resp) = &ex.response {
+                    // Значения всех заголовков ответа — заимствованные срезы потока. `extend`
+                    // дописывает в вектор всё, что выдаёт итератор.
+                    parts.extend(
+                        resp.headers
+                            .iter()
+                            .map(|h| Cow::Borrowed(h.value.as_bytes())),
+                    );
+                    parts.push(resp.decoded_body());
+                }
+            }
+            None => parts.push(Cow::Borrowed(flow.stream(Direction::ToClient))),
+        }
+        let mut flags: Vec<String> = parts
+            .iter()
+            // `flat_map`: для каждого куска — свой итератор совпадений, а наружу идёт один общий
+            // поток. `part` имеет тип `&Cow<[u8]>` и превращается в `&[u8]` через deref coercion.
+            .flat_map(|part| self.flag.find_iter(part))
             // Совпадение — байты; для сообщения превращаем их в String.
             .map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned())
             .collect();
-        // `dedup` убирает только СОСЕДНИЕ повторы (один и тот же флаг дважды подряд).
+        // `dedup` убирает только СОСЕДНИЕ повторы, поэтому сначала сортировка: одинаковые флаги
+        // оказываются рядом, даже если в ответе между ними стоял другой флаг (A, B, A) или один
+        // нашёлся в заголовке, а второй в теле.
+        flags.sort();
         flags.dedup();
         flags
     }

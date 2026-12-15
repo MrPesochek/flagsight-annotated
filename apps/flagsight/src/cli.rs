@@ -181,9 +181,9 @@ pub struct LiveArgs {
     pub filter: Option<String>,
     #[arg(long)]
     pub port: Option<u16>,
-    // Внимание: с этапа 2 в режиме `live --json` печатаются срабатывания (Alert) в формате JSON
-    // Lines, а не потоки — текст справки здесь отстаёт от поведения (см. main::live и emit_alerts).
-    #[arg(long, help = "Print flows as JSON lines instead of alerts")]
+    // С этапа 2 в режиме `live --json` печатаются срабатывания (Alert) в формате JSON Lines, а не
+    // потоки (см. main::live и emit_alerts).
+    #[arg(long, help = "Print alerts as JSON lines")]
     pub json: bool,
     // Этап 2: отчёт при выходе, порог серьёзности, число потоков-анализаторов и опции правил — те
     // же, что у `analyze`.

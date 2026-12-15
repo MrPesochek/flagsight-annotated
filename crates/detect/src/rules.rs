@@ -115,13 +115,17 @@ impl Op {
 // по очереди пробует варианты сверху вниз и берёт первый подошедший. `true` -> Bool, `3` и `0.5` ->
 // Num, `"abc"` -> Text, `[GET, POST]` -> List. Порядок вариантов важен: Bool и Num стоят раньше
 // Text.
+//
+// Элементы списка — снова `Literal` (рекурсивный тип, через Vec это допустимо): каждый элемент
+// разбирается по тем же правилам, поэтому в списке могут быть и строки, и числа — `[GET, POST]`,
+// `[80, 8080]`. Раньше здесь был `Vec<String>`, и список чисел не разбирался вовсе.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum Literal {
     Bool(bool),
     Num(f64),
     Text(String),
-    List(Vec<String>),
+    List(Vec<Literal>),
 }
 
 // Условие в том виде, как оно записано в файле. Снова `untagged`: вариант выбирается по набору
@@ -432,9 +436,10 @@ fn compare(actual: &Value<'_>, op: Op, expected: &Literal, regex: Option<&Regex>
             // ветка нужна для исчерпывающего match.
             _ => false,
         },
-        (Op::In, Literal::List(items)) => actual
-            .as_text()
-            .is_some_and(|a| items.iter().any(|i| i == a)),
+        // `in`: значение равно хотя бы одному элементу списка. Сравнение — то же `equals`, что и у
+        // `==`, поэтому числа сравниваются с числами, текст с текстом, а элемент другого типа
+        // просто не совпадает.
+        (Op::In, Literal::List(items)) => items.iter().any(|item| equals(actual, item)),
         _ => false,
     }
 }
@@ -474,6 +479,8 @@ rules:
       all:
         - { feature: http.user_agent, op: contains, value: "python" }
         - not: { feature: http.method, op: in, value: [GET, POST] }
+  - name: ports
+    when: { feature: net.server_port, op: in, value: [80, 8080] }
 "#;
 
     fn features(pairs: &[(&'static str, Value<'static>)]) -> FeatureSet<'static> {
@@ -488,7 +495,7 @@ rules:
     fn parses_and_evaluates_nested_conditions() {
         let rules = RuleSet::from_yaml(YAML).unwrap();
         assert_eq!(rules.flag_regex, "FLAG\\{[a-z]+\\}");
-        assert_eq!(rules.rules.len(), 2);
+        assert_eq!(rules.rules.len(), 3);
         assert!(rules.rules[0].ban);
 
         let fs = features(&[("content.sql_keywords", Value::from(3usize))]);
@@ -501,6 +508,15 @@ rules:
         ]);
         let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["odd-client"]);
+    }
+
+    // `in` со списком чисел: порт 8080 входит в `[80, 8080]`, срабатывает только правило `ports`.
+    #[test]
+    fn in_accepts_numbers() {
+        let rules = RuleSet::from_yaml(YAML).unwrap();
+        let fs = features(&[("net.server_port", Value::from(8080u16))]);
+        let names: Vec<_> = rules.matching(&fs).map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ports"]);
     }
 
     #[test]
