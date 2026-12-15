@@ -1,31 +1,43 @@
-//! Точка входа приложения `flagsight`: разбор командной строки и пять команд.
+//! Точка входа приложения `flagsight`: разбор командной строки и семь команд.
 //!
 //! `flows` — таблица соединений из pcap-файла; `show` — подробности одного соединения
-//! (HTTP-обмены или сырые данные); `packets` — список пакетов, как в tcpdump; `live` — захват с
-//! интерфейса в реальном времени; `interfaces` — список интерфейсов.
+//! (HTTP-обмены или сырые данные); `packets` — список пакетов, как в tcpdump; `analyze` (этап 2)
+//! — прогнать дамп через детекторы и напечатать срабатывания; `inspect` (этап 2) — показать все
+//! признаки одного соединения «под микроскопом»; `live` — захват с интерфейса в реальном времени
+//! (с этапа 2 — вместе с анализом и горячей перезагрузкой правил); `interfaces` — список
+//! интерфейсов.
 //!
 //! Это единственный крейт, где используется `anyhow`. В библиотеках ошибки — точные enum
 //! (thiserror), чтобы вызывающий мог их различать. В приложении ошибку уже никто не разбирает —
 //! её показывают человеку, поэтому важнее удобство и контекст («не могу открыть такой-то файл»),
 //! а не тип (лекция 5, слайды «thiserror для библиотек», «anyhow для приложений»).
 
-// Модули бинарного крейта: cli — описание аргументов, output — печать, pipeline — потоки ОС и
-// конвейер обработки.
+// Модули бинарного крейта: analysis — пул потоков-анализаторов и перезагрузка правил (этап 2),
+// cli — описание аргументов, output — печать, pipeline — поток захвата и конвейер сборки
+// соединений, report — накопление результатов и JSON-отчёт (этап 2).
+mod analysis;
 mod cli;
 mod output;
 mod pipeline;
+mod report;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use flagsight_capture::open_file;
 use flagsight_proto::{Transport, decode};
 
-use crate::cli::{Cli, Command, FlowsArgs, LiveArgs, PacketsArgs, ShowArgs};
+use flagsight_detect::{Alert, ClientTracker, Severity, SubjectKind};
+
+use crate::analysis::SharedEngine;
+use crate::cli::{
+    AnalyzeArgs, Cli, Command, FlowsArgs, InspectArgs, LiveArgs, PacketsArgs, ShowArgs,
+};
 use crate::output::FlowSummary;
 use crate::pipeline::Clock;
+use crate::report::Collector;
 
 // main может возвращать Result: при Err программа печатает ошибку (вместе с цепочкой причин из
 // anyhow) и завершается с ненулевым кодом. `anyhow::Result<T>` — это `Result<T, anyhow::Error>`,
@@ -41,6 +53,8 @@ fn main() -> anyhow::Result<()> {
         Command::Flows(args) => flows(args),
         Command::Show(args) => show(args),
         Command::Packets(args) => packets(args),
+        Command::Analyze(args) => analyze(args),
+        Command::Inspect(args) => inspect(args),
         Command::Live(args) => live(args),
         Command::Interfaces => interfaces(),
     }
@@ -117,6 +131,148 @@ fn show(args: ShowArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Команда `analyze` (этап 2): прогнать дамп через детекторы, печатать срабатывания по мере
+// появления, в конце — сводку и, если просили, JSON-отчёт.
+fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
+    let source =
+        open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
+    // Движок заворачивается в те же три слоя, что и для `live`, хотя при чтении файла правила не
+    // перезагружаются: так у `analysis::analyze` одна сигнатура для обоих режимов.
+    let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
+    // Перевод типа CLI в тип библиотеки (см. `impl From` в cli.rs).
+    let min = Severity::from(args.min_severity);
+    let mut collector = Collector::default();
+    let stats = analysis::analyze(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        &engine,
+        analysis::worker_count(args.workers),
+        // Замыкание выполняется в потоке вывода. Оно захватывает `collector` по изменяемой ссылке —
+        // локальную переменную этой функции, из другого потока. Это допустимо только потому, что
+        // внутри `analysis::analyze` используется `thread::scope`: поток гарантированно завершится
+        // раньше, чем `collector` выйдет из области видимости.
+        |result| {
+            // Сначала печать (по ссылке), потом `result` целиком уходит в collector (по значению).
+            emit_alerts(&result.alerts, min, false);
+            collector.add(result);
+        },
+    )?;
+    // К этой строке все потоки уже завершены, заимствование `collector` замыканием закончилось — им
+    // снова можно пользоваться напрямую.
+    collector.sort();
+    output::print_alert_summary(&collector);
+    output::print_stats(&stats, collector.flows.len());
+    if let Some(path) = &args.report {
+        report::write(path, &stats, &collector)?;
+        eprintln!("report written to {}", path.display());
+    }
+    Ok(())
+}
+
+// Печать срабатываний не ниже порога. Сравнение `a.severity >= min` работает благодаря
+// `derive(PartialOrd, Ord)` у Severity.
+fn emit_alerts(alerts: &[Alert], min: Severity, json: bool) {
+    for alert in alerts.iter().filter(|a| a.severity >= min) {
+        if json {
+            match serde_json::to_string(alert) {
+                Ok(line) => println!("{line}"),
+                Err(e) => eprintln!("warning: {e}"),
+            }
+        } else {
+            output::print_alert(alert);
+        }
+    }
+}
+
+// Команда `inspect` (этап 2): показать все признаки и срабатывания одного соединения — «запрос под
+// микроскопом». Работает в одном потоке, без пула.
+fn inspect(args: InspectArgs) -> anyhow::Result<()> {
+    let source =
+        open_file(&args.pcap).with_context(|| format!("cannot open {}", args.pcap.display()))?;
+    let engine = analysis::load_engine(&args.rules)?;
+    let mut flows = Vec::new();
+    pipeline::run(
+        source,
+        pipeline::flow_config(&args.table),
+        Clock::Capture,
+        |flow| {
+            // Сохраняются и все соединения с меньшими номерами: признаки `client.*` зависят от
+            // истории клиента, и чтобы они получились такими же, как при полном анализе, эту
+            // историю нужно воспроизвести.
+            if flow.id <= args.flow_id {
+                flows.push(flow);
+            }
+        },
+    )?;
+    flows.sort_by_key(|f| f.id);
+    // Потоков здесь нет, но API движка принимает `&Mutex<ClientTracker>` — создаём локальный.
+    // Захват свободного мьютекса стоит одну атомарную операцию.
+    let clients = Mutex::new(ClientTracker::default());
+    // let-else: номер не найден — выходим с ошибкой (`bail!` из anyhow).
+    let Some(target) = flows.iter().position(|f| f.id == args.flow_id) else {
+        bail!("flow {} not found", args.flow_id);
+    };
+    // «Прогрев» статистики клиентов: по предыдущим соединениям признаки извлекаются, а результат
+    // отбрасывается — важен побочный эффект в трекере.
+    for flow in &flows[..target] {
+        engine.extract(flow, &clients);
+    }
+    let flow = &flows[target];
+    let analysis = engine.analyze(flow, &clients);
+    // Фильтр по `--exchange`: без опции подходят все объекты; с опцией — только HTTP-обмен с этим
+    // номером. Замыкание захватывает `args.exchange` (Option<usize> — Copy).
+    let wanted = |kind: &SubjectKind| match (args.exchange, kind) {
+        (None, _) => true,
+        (Some(n), SubjectKind::Http { index }) => n == *index,
+        (Some(_), _) => false,
+    };
+
+    if args.json {
+        let subjects: Vec<_> = analysis
+            .subjects
+            .iter()
+            .filter(|s| wanted(&s.kind))
+            // Макрос `json!` строит serde_json::Value из литерала, подставляя любые значения,
+            // реализующие Serialize: вид объекта, время и набор признаков (FeatureSet сериализуется
+            // как словарь).
+            .map(|s| serde_json::json!({ "kind": s.kind, "ts": s.ts.secs_f64(), "features": s.features }))
+            .collect();
+        let alerts: Vec<_> = analysis
+            .alerts
+            .iter()
+            .filter(|a| wanted(&a.subject))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "flow": flow.id, "subjects": subjects, "alerts": alerts })
+            )?
+        );
+        return Ok(());
+    }
+
+    // Текстовый вывод: для каждого объекта — признаки и его срабатывания.
+    println!("flow {}  {} -> {}", flow.id, flow.client, flow.server);
+    for subject in analysis.subjects.iter().filter(|s| wanted(&s.kind)) {
+        output::print_subject(subject);
+        let alerts: Vec<_> = analysis
+            .alerts
+            .iter()
+            // Срабатывание привязано к объекту через SubjectKind (для HTTP — с номером обмена).
+            .filter(|a| a.subject == subject.kind)
+            .collect();
+        if alerts.is_empty() {
+            println!("  no alerts");
+        }
+        for alert in alerts {
+            println!("  ! {} [{}] {}", alert.rule, alert.severity, alert.message);
+        }
+        println!();
+    }
+    Ok(())
+}
+
 // Команда `packets`: без таблицы потоков и без второго потока ОС — просто читаем и печатаем
 // каждый пакет.
 fn packets(args: PacketsArgs) -> anyhow::Result<()> {
@@ -168,9 +324,9 @@ fn packets(args: PacketsArgs) -> anyhow::Result<()> {
 fn live(args: LiveArgs) -> anyhow::Result<()> {
     use flagsight_capture::live::LiveCapture;
 
-    // Флаг остановки, общий для трёх владельцев: этой функции, обработчика Ctrl-C и потока
-    // захвата. `Arc::clone` не копирует флаг, а увеличивает счётчик ссылок (лекция 7; лонгрид
-    // 11).
+    // Флаг остановки, общий для четырёх владельцев: этой функции, обработчика Ctrl-C, потока
+    // захвата и (с этапа 2) потока перезагрузки правил. `Arc::clone` не копирует флаг, а
+    // увеличивает счётчик ссылок (лекция 7; лонгрид 11).
     //
     // Обработчик сигнала выполняется в отдельном потоке (его создаёт крейт ctrlc), поэтому
     // замыкание обязано быть `move` (забирает свой Arc внутрь себя) и `Send + 'static` (не держит
@@ -181,17 +337,27 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     let handler_stop = Arc::clone(&stop);
     ctrlc::set_handler(move || handler_stop.store(true, Ordering::Relaxed))?;
 
+    // Движок и поток перезагрузки правил. Перезагрузчик получает свои копии двух Arc: ячейки с
+    // движком и флага остановки.
+    let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
+    let reloader = analysis::spawn_reloader(
+        args.rules.rules.clone(),
+        args.rules.flag_regex.clone(),
+        Arc::clone(&engine),
+        Arc::clone(&stop),
+    );
     // `args.filter.as_deref()` превращает Option<String> в Option<&str>, не забирая строку.
     let capture = LiveCapture::open(&args.interface, args.filter.as_deref(), Arc::clone(&stop))
         .with_context(|| format!("cannot capture on {}", args.interface))?;
     // Служебные сообщения идут в stderr (eprintln!), данные — в stdout. Поэтому `flagsight live
-    // --json > flows.jsonl` запишет в файл только JSON.
+    // --json > alerts.jsonl` запишет в файл только JSON.
     eprintln!("capturing on {}, press Ctrl-C to stop", args.interface);
-    if !args.json {
-        output::print_header();
-    }
-    let mut count = 0usize;
-    let stats = pipeline::run(
+
+    // С этапа 2 живой режим не печатает таблицу потоков, а анализирует соединения и выводит
+    // срабатывания — сразу, как только соединение завершилось и было проверено.
+    let min = Severity::from(args.min_severity);
+    let mut collector = Collector::default();
+    let stats = analysis::analyze(
         // LiveCapture упаковывается в тот же Box<dyn Iterator + Send>, что и чтение файла:
         // конвейеру всё равно, какой источник.
         Box::new(capture),
@@ -199,27 +365,35 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
         // Живой захват: если пакетов нет, время всё равно идёт — конвейер раз в секунду сам
         // проверяет таблицу на простаивающие потоки (см. pipeline::Clock::Wall).
         Clock::Wall,
-        |flow| {
-            // В живом режиме поток печатается сразу, как только он завершился, — не дожидаясь
-            // конца захвата.
-            if args.port.is_some_and(|p| flow.server.port != p) {
+        &engine,
+        analysis::worker_count(args.workers),
+        |result| {
+            // Фильтр по порту сервера: соединения с других портов не печатаются и не попадают в
+            // отчёт (но анализ они уже прошли и в статистике клиентов учтены).
+            if args.port.is_some_and(|p| result.flow.server.port != p) {
                 return;
             }
-            count += 1;
-            let summary = FlowSummary::from_flow(&flow);
-            if args.json {
-                match serde_json::to_string(&summary) {
-                    Ok(line) => println!("{line}"),
-                    // Замыкание возвращает (), `?` в нём использовать нельзя — ошибку
-                    // сериализации печатаем и продолжаем работу.
-                    Err(e) => eprintln!("warning: {e}"),
-                }
-            } else {
-                summary.print_line();
-            }
+            // С `--json` каждое срабатывание печатается одной строкой JSON (JSON Lines). Ошибка
+            // сериализации внутри emit_alerts печатается как предупреждение: замыкание возвращает
+            // (), `?` в нём недоступен.
+            emit_alerts(&result.alerts, min, args.json);
+            collector.add(result);
         },
     )?;
-    output::print_stats(&stats, count);
+    // Захват мог закончиться и без Ctrl-C (ошибка интерфейса). Поднимаем флаг сами, чтобы поток
+    // перезагрузки вышел из цикла, и ждём его; он проверяет флаг раз в 2 секунды, поэтому выход
+    // может занять до двух секунд.
+    stop.store(true, Ordering::Relaxed);
+    if reloader.join().is_err() {
+        eprintln!("warning: rules reloader panicked");
+    }
+    collector.sort();
+    output::print_alert_summary(&collector);
+    output::print_stats(&stats, collector.flows.len());
+    if let Some(path) = &args.report {
+        report::write(path, &stats, &collector)?;
+        eprintln!("report written to {}", path.display());
+    }
     Ok(())
 }
 

@@ -114,5 +114,173 @@ def stage1(path):
     wrpcap(path, p)
 
 
+# ---- Демо-игра Attack-Defense для этапа 2 (команда: python tools/gen_demo.py game) ----
+#
+# Сценарий: наш сервис 10.60.1.2 — веб-приложение «заметки» на порту 8080 и текстовый сервис vault
+# на порту 31337. В дампе tests/data/game.pcap:
+#   * 5 раундов проверяющей системы (чекера), по одному в минуту; с четвёртого раунда чекер
+#     приходит с другого IP-адреса (10.10.10.1 -> 10.10.10.7);
+#   * атакующий 10.60.5.2: цепочка IDOR (чтение чужих заметок) и атака на vault;
+#   * атакующий 10.60.6.2: SQL-инъекция в поиске;
+#   * сканер 10.60.7.2: перебор путей, один из них с обходом каталога;
+#   * вывоз данных через DNS с самого сервиса.
+# Всего 19 соединений и 13 ответов с флагом (9 чтений чекером, 4 кражи).
+#
+# Сетевые «почерки»: порядок TCP-опций в SYN, TTL и размер окна у чекера и у двух атакующих разные —
+# по ним их можно различать, даже когда User-Agent одинаковый (python-requests). У сканера опции как
+# у чекера, но другой TTL и другие HTTP-заголовки.
+SERVICE = "10.60.1.2"
+CHECKER_OPTS = [("MSS", 1460), ("SAckOK", b""), ("Timestamp", (1, 0)), ("NOP", None), ("WScale", 7)]
+CHECKER_HEADERS = ["User-Agent: python-requests/2.31.0", "Accept-Encoding: gzip, deflate", "Accept: */*", "Connection: keep-alive"]
+ATTACKER_OPTS = [("MSS", 1380), ("NOP", None), ("WScale", 8), ("SAckOK", b""), ("Timestamp", (7, 0))]
+
+
+# Флаг в формате по умолчанию: 31 символ [A-Z0-9] и «=».
+def flag():
+    return "".join(random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(31)) + "="
+
+
+# HTTP-запрос к сервису: необязательные заголовки клиента, cookie и тело.
+def req(method, path, body=b"", headers=None, cookie=None, ctype="application/x-www-form-urlencoded"):
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {SERVICE}:8080"] + (headers or [])
+    if cookie:
+        lines.append(f"Cookie: {cookie}")
+    if body:
+        lines += [f"Content-Type: {ctype}", f"Content-Length: {len(body)}"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+# HTTP-ответ сервиса; cookie — выдать сессию через Set-Cookie.
+def resp(body, status="200 OK", cookie=None, ctype="application/json"):
+    head = f"HTTP/1.1 {status}\r\nServer: werkzeug\r\nContent-Type: {ctype}\r\n"
+    if cookie:
+        head += f"Set-Cookie: session={cookie}; Path=/; HttpOnly\r\n"
+    return (head + f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+
+
+# TCP-соединение (класс Conn из первой части файла) с HTTP keep-alive поверх: каждый call() — один
+# запрос и готовый ответ на него.
+class Http:
+    def __init__(self, p, ip, port, t, ttl, win, opts, headers):
+        self.conn = Conn(p, ip, port, SERVICE, 8080, t, ttl=ttl, win=win, opts=opts).handshake()
+        self.headers = headers
+
+    def call(self, method, path, response, body=b"", cookie=None, ctype="application/x-www-form-urlencoded"):
+        self.conn.send(True, req(method, path, body, self.headers, cookie, ctype))
+        self.conn.send(False, response)
+        return self
+
+    def close(self):
+        self.conn.close()
+        return self.conn.t
+
+
+# Чекер кладёт флаг: регистрация, вход (получает cookie), создание заметки с флагом. Флаг идёт В
+# ЗАПРОСЕ — утечкой это не считается.
+def checker(p, ip, port, t, user, note_flag, note_id):
+    c = Http(p, ip, port, t, 62, 64240, CHECKER_OPTS, CHECKER_HEADERS)
+    sid = f"{random.getrandbits(64):016x}"
+    c.call("POST", "/register", resp(b'{"ok":true}'), f"login={user}&password=pw{user}".encode())
+    c.call("POST", "/login", resp(b'{"ok":true}', cookie=sid), f"login={user}&password=pw{user}".encode())
+    c.call("POST", "/api/notes", resp(f'{{"id":{note_id}}}'.encode()), f"text={note_flag}".encode(), cookie=f"session={sid}")
+    return c.close()
+
+
+# Чекер проверяет флаг: вход и чтение своей заметки. Флаг идёт В ОТВЕТЕ — для анализатора это
+# выглядит так же, как кража (отличать чекер — задача этапа 3).
+def checker_get(p, ip, port, t, user, note_flag, note_id):
+    c = Http(p, ip, port, t, 62, 64240, CHECKER_OPTS, CHECKER_HEADERS)
+    sid = f"{random.getrandbits(64):016x}"
+    c.call("POST", "/login", resp(b'{"ok":true}', cookie=sid), f"login={user}&password=pw{user}".encode())
+    c.call("GET", f"/api/notes/{note_id}", resp(f'{{"id":{note_id},"text":"{note_flag}"}}'.encode()), cookie=f"session={sid}")
+    return c.close()
+
+
+# Сборка всей игры. Фиксированное зерно генератора случайных чисел: файл получается одинаковым при
+# каждом запуске, и тесты могут рассчитывать на точные числа.
+def game(path):
+    random.seed(2026)
+    p = []
+    t0 = 1_765_000_000.0
+    notes = {}
+    attacker_headers = ["User-Agent: python-requests/2.31.0", "Accept: */*"]
+    browser = ["user-agent: Mozilla/5.0 (X11; Linux x86_64)", "accept: text/html", "accept-language: en-US"]
+
+    # Пять раундов чекера. В каждом: положить флаг (+1 с), прочитать его (+20 с) и, начиная со
+    # второго раунда, проверить флаг прошлого раунда в сервисе vault (+25 с).
+    for rnd in range(5):
+        t = t0 + rnd * 60
+        # Смена адреса чекера с четвёртого раунда: по одному IP его не узнать.
+        checker_ip = "10.10.10.1" if rnd < 3 else "10.10.10.7"
+        user = f"u{random.getrandbits(32):08x}"
+        note_id = 100 + rnd
+        notes[note_id] = flag()
+        checker(p, checker_ip, 40000 + rnd * 10, t + 1, user, notes[note_id], note_id)
+        checker_get(p, checker_ip, 40001 + rnd * 10, t + 20, user, notes[note_id], note_id)
+        if rnd >= 1:
+            prev = 100 + rnd - 1
+            v = Conn(p, checker_ip, 40002 + rnd * 10, SERVICE, 31337, t + 25, ttl=62, opts=CHECKER_OPTS).handshake()
+            v.send(False, b"vault> ").send(True, f"get {prev} pw{prev}\n".encode())
+            v.send(False, f"{notes[prev]}\nvault> ".encode()).close()
+
+    t = t0 + 150
+    # Атакующий 1 — IDOR (доступ к чужим объектам по идентификатору). Регистрируется, входит,
+    # получает cookie; запрашивает список заметок (`owner=*`) и из JSON-ответа узнаёт чужие id;
+    # затем с той же cookie читает заметки 101 и 102 — в ответах чужие флаги. Каждый запрос по
+    # отдельности выглядит обычным: атаку выдаёт только цепочка и флаги в ответах.
+    a = Http(p, "10.60.5.2", 51000, t, 61, 29200, ATTACKER_OPTS, attacker_headers)
+    sid = "a1b2c3d4e5f60718"
+    a.call("POST", "/register", resp(b'{"ok":true}'), b"login=hax0r&password=hax0r")
+    a.call("POST", "/login", resp(b'{"ok":true}', cookie=sid), b"login=hax0r&password=hax0r")
+    listing = ",".join(f'{{"id":{i},"owner":"u"}}' for i in sorted(notes)[:3])
+    a.call("GET", "/api/notes?owner=*", resp(f"[{listing}]".encode()), cookie=f"session={sid}")
+    a.call("GET", "/api/notes/101", resp(f'{{"id":101,"text":"{notes[101]}"}}'.encode()), cookie=f"session={sid}")
+    a.call("GET", "/api/notes/102", resp(f'{{"id":102,"text":"{notes[102]}"}}'.encode()), cookie=f"session={sid}")
+    a.close()
+
+    t = t0 + 210
+    # Атакующий 2 — SQL-инъекция в параметре поиска (`x' union select text,1 from notes--`,
+    # URL-кодированная); в ответе флаг четвёртого раунда.
+    s = Http(p, "10.60.6.2", 52000, t, 61, 29200, ATTACKER_OPTS, attacker_headers)
+    q = "q=x%27%20union%20select%20text,1%20from%20notes--"
+    s.call("GET", f"/search?{q}", resp(f'[{{"text":"{notes[103]}"}}]'.encode()))
+    s.close()
+
+    t = t0 + 230
+    # Сканер: восемь запросов к несуществующим путям с «браузерными» заголовками в нижнем регистре,
+    # все ответы 404; последний путь содержит `../../etc/passwd` (обход каталога).
+    x = Http(p, "10.60.7.2", 53000, t, 60, 64240, CHECKER_OPTS, browser)
+    for word in ["admin", "backup", ".git/HEAD", "config", "debug", "flag", "api/v2", "static/../../etc/passwd"]:
+        x.call("GET", f"/{word}", resp(b"not found", status="404 Not Found", ctype="text/html"))
+    x.close()
+
+    t = t0 + 240
+    # Атакующий 1 снова: атака на текстовый сервис vault (не HTTP) — инъекция в пароль (`x' or
+    # '1'='1`), в ответе флаг.
+    v = Conn(p, "10.60.5.2", 51500, SERVICE, 31337, t, ttl=61, win=29200, opts=ATTACKER_OPTS).handshake()
+    v.send(False, b"vault> ").send(True, b"get 103 x' or '1'='1\n")
+    v.send(False, f"{notes[103]}\nvault> ".encode()).close()
+
+    t = t0 + 250
+    # Вывоз данных через DNS: сам сервис отправляет запрос с длинной случайной меткой (50 символов)
+    # — как при туннелировании украденного в именах DNS.
+    lbl = "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(50))
+    dq = Ether() / IP(src=SERVICE, dst="10.60.0.1") / UDP(sport=53001, dport=53) / DNS(id=9, rd=1, qd=DNSQR(qname=f"{lbl}.exfil.example"))
+    dq.time = t
+    p.append(dq)
+
+    # Пакеты всех соединений перемешиваются по времени, как в настоящем дампе; в конце печатаются
+    # флаги по номерам заметок — для сверки с выводом анализатора.
+    p.sort(key=lambda x: float(x.time))
+    wrpcap(path, p)
+    for note_id, f in sorted(notes.items()):
+        print(note_id, f)
+
+
 if __name__ == "__main__":
-    stage1(sys.argv[1] if len(sys.argv) > 1 else "tests/data/stage1.pcap")
+    # `game [путь]` — сгенерировать демо-игру; иначе — дамп этапа 1.
+    args = sys.argv[1:]
+    if args and args[0] == "game":
+        game(args[1] if len(args) > 1 else "tests/data/game.pcap")
+    else:
+        stage1(args[-1] if args else "tests/data/stage1.pcap")

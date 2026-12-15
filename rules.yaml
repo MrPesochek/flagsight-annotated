@@ -1,0 +1,129 @@
+# Правила обнаружения flagsight (этап 2).
+#
+# Файл читается при запуске команд `analyze`, `inspect` и `live` (опция `-r/--rules`, по умолчанию
+# `rules.yaml` в текущем каталоге). В режиме `live` он перечитывается на ходу: программа раз в 2
+# секунды проверяет время изменения файла и, если правила корректны, начинает применять их к
+# следующим соединениям. Если в новом файле ошибка — остаются прежние правила, а ошибки печатаются
+# (все сразу, а не только первая).
+#
+# Правило состоит из полей:
+#   name         обязательное уникальное имя; попадает в срабатывание и в отчёт
+#   severity     info | low | medium | high | critical   (по умолчанию info)
+#   ban          true | false — рекомендация заблокировать клиента (по умолчанию false)
+#   description  текст срабатывания (необязательно)
+#   when         условие — обязательно
+#
+# Условие — это одно из четырёх:
+#   { feature: ИМЯ, op: ОПЕРАТОР, value: ЗНАЧЕНИЕ }   проверка одного признака
+#   all: [ условие, ... ]                             И: должны выполниться все
+#   any: [ условие, ... ]                             ИЛИ: достаточно одного
+#   not: условие                                      НЕ
+# Условия можно вкладывать друг в друга на любую глубину.
+#
+# Операторы:
+#   "==", "!="            равенство; значение — число, строка или true/false
+#   ">", ">=", "<", "<="  сравнение чисел (true считается 1, false — 0)
+#   contains              подстрока без учёта регистра; значение — строка
+#   matches               регулярное выражение (синтаксис крейта regex); значение — строка
+#   in                    точное совпадение с одним из элементов списка строк: [GET, POST]
+# Операторы сравнения надо брать в кавычки (`">="`): без них YAML поймёт `>` по-своему.
+#
+# Имена признаков — см. docs/stage-2.md (каталог признаков) или вывод команды `flagsight inspect
+# ФАЙЛ НОМЕР`. Опечатка в имени признака — ошибка загрузки. Если признака у объекта нет (например,
+# dns.* у HTTP-запроса), проверка считается невыполненной.
+
+# Формат флага — регулярное выражение. Здесь: 31 заглавная буква или цифра и знак «=». Можно
+# переопределить опцией --flag-regex. Строка, похожая на флаг, в ответе сервера всегда даёт
+# срабатывание `flag-in-response` уровня critical — для этого правило писать не нужно.
+flag_regex: "[A-Z0-9]{31}="
+
+rules:
+  # SQL-инъекция: атакующий дописывает SQL в параметр запроса. Срабатывает, если найдено три разных
+  # SQL-признака (union, select, комментарий `--` и т. п.) либо два признака вместе с двумя
+  # спецсимволами (кавычки, скобки...). Пример использования `any` с вложенным `all`.
+  - name: sqli
+    severity: high
+    ban: true
+    description: SQL keywords in request parameters
+    when:
+      any:
+        - { feature: content.sql_keywords, op: ">=", value: 3 }
+        - all:
+            - { feature: content.sql_keywords, op: ">=", value: 2 }
+            - { feature: content.special_chars, op: ">=", value: 2 }
+
+  # Внедрение команд ОС: три разных признака оболочки (`;`, `|`, `$(`, `cat `, `/bin/`...) и минимум
+  # два спецсимвола. Требуются оба условия: по отдельности `;` и `|` встречаются и в обычных
+  # запросах.
+  - name: command-injection
+    severity: high
+    ban: true
+    description: shell metacharacters and commands in input
+    when:
+      all:
+        - { feature: content.shell_keywords, op: ">=", value: 3 }
+        - { feature: content.special_chars, op: ">=", value: 2 }
+
+  # Внедрение в шаблон (SSTI): два признака шаблонизатора (`{{`, `}}`, `{%`, `__class__`...) либо
+  # `{{...}}` прямо в пути запроса. Пример оператора `matches`; в регулярном выражении фигурные
+  # скобки экранированы, а обратная косая черта удвоена, потому что строка в двойных кавычках YAML.
+  - name: template-injection
+    severity: high
+    ban: true
+    when:
+      any:
+        - { feature: content.template_keywords, op: ">=", value: 2 }
+        - { feature: http.path, op: matches, value: "\\{\\{.*\\}\\}" }
+
+  # Выход из каталога: `../`, `..\`, `/proc/self` в запросе. Условие из одной проверки — без
+  # all/any.
+  - name: path-traversal
+    severity: medium
+    ban: true
+    when:
+      { feature: content.traversal, op: ">=", value: 1 }
+
+  # Двойное URL-кодирование (`%2527`): в обычном трафике почти не встречается, так обходят фильтры.
+  # Пример сравнения с булевым значением.
+  - name: double-encoding
+    severity: medium
+    when:
+      { feature: content.double_url_encoded, op: "==", value: true }
+
+  # Тело запроса не соответствует своему Content-Type (не-JSON под видом JSON, тело без заголовка) —
+  # так выглядят запросы, собранные вручную.
+  - name: odd-body
+    severity: low
+    description: body does not match its Content-Type
+    when:
+      { feature: http.content_type_mismatch, op: "==", value: true }
+
+  # Бинарные данные в соединении с неопознанным протоколом (net.app == "?"): много непечатаемых
+  # байтов в коротком потоке — возможный эксплойт на повреждение памяти (pwn).
+  - name: binary-in-text-protocol
+    severity: low
+    when:
+      all:
+        - { feature: net.app, op: "==", value: "?" }
+        - { feature: content.nonprintable, op: ">=", value: 8 }
+        - { feature: content.len, op: "<", value: 4096 }
+
+  # Сканер: клиент обошёл 20 и более разных путей, и не меньше половины ответов — ошибки (4xx/5xx).
+  # Признаки client.* считаются по всем соединениям одного IP-адреса.
+  - name: scanner
+    severity: medium
+    description: many distinct endpoints with mostly errors
+    when:
+      all:
+        - { feature: client.distinct_paths, op: ">=", value: 20 }
+        - { feature: client.error_ratio, op: ">=", value: 0.5 }
+
+  # DNS-туннель: длинное имя запроса с «случайной» (высокоэнтропийной) меткой — так данные вывозят
+  # наружу в именах DNS-запросов. Клиентом здесь будет тот, кто отправил запрос, то есть, возможно,
+  # наш собственный взломанный сервис.
+  - name: dns-tunnel
+    severity: medium
+    when:
+      all:
+        - { feature: dns.qname_len, op: ">=", value: 60 }
+        - { feature: dns.label_entropy, op: ">=", value: 3.5 }

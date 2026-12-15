@@ -39,8 +39,9 @@ const EXPIRE_EVERY: Duration = Duration::from_secs(5);
 // Сколько главный поток ждёт пакет в живом режиме, прежде чем проверить таймауты без пакета.
 const TICK: Duration = Duration::from_secs(1);
 
-// Счётчики для итоговой строки: всего пакетов, разобрано, пропущено (не IP), битых, байт.
-#[derive(Debug, Default, Clone, Copy)]
+// Счётчики для итоговой строки: всего пакетов, разобрано, пропущено (не IP), битых, байт. С этапа 2
+// структура ещё и сериализуется (derive Serialize) — она попадает в JSON-отчёт как раздел `stats`.
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct Stats {
     pub packets: u64,
     pub decoded: u64,

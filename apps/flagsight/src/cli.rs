@@ -29,8 +29,92 @@ pub enum Command {
     Flows(FlowsArgs),
     Show(ShowArgs),
     Packets(PacketsArgs),
+    // Этап 2: `analyze` — анализ дампа детекторами, `inspect` — признаки одного соединения.
+    Analyze(AnalyzeArgs),
+    Inspect(InspectArgs),
     Live(LiveArgs),
     Interfaces,
+}
+
+// Опции правил — общие для `analyze`, `inspect` и `live`; подключаются через `flatten`, как
+// TableArgs. Комментарии у полей намеренно обычные (`//`), а не документирующие (`///`): clap
+// превращает doc-комментарии в текст `--help`, и справка программы изменилась бы.
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    // Путь к файлу правил; по умолчанию `rules.yaml` в текущем каталоге. Если файла нет, программа
+    // предупреждает и работает на встроенных детекторах.
+    #[arg(
+        long,
+        short = 'r',
+        default_value = "rules.yaml",
+        help = "Rules file, reloaded on change in live mode"
+    )]
+    pub rules: PathBuf,
+    // Формат флага из командной строки важнее записанного в файле: у разных соревнований он разный,
+    // и менять его ради одного запуска в файле неудобно.
+    #[arg(long, help = "Override flag_regex from the rules file")]
+    pub flag_regex: Option<String>,
+}
+
+// Аргументы `analyze`.
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    pub pcap: PathBuf,
+    #[arg(long, help = "Write a JSON report to this file")]
+    pub report: Option<PathBuf>,
+    // `value_enum` — значение опции разбирается как вариант перечисления: clap сам проверит ввод и
+    // перечислит допустимые значения в справке. По умолчанию Low: подсказки уровня Info скрыты.
+    #[arg(long, value_enum, default_value_t = MinSeverity::Low)]
+    pub min_severity: MinSeverity,
+    // None — «выбрать автоматически» (см. analysis::worker_count).
+    #[arg(long, help = "Analysis threads (default: number of CPUs, max 8)")]
+    pub workers: Option<usize>,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+// Аргументы `inspect`: файл, номер соединения и, если нужно, номер HTTP-обмена внутри него.
+#[derive(Debug, Args)]
+pub struct InspectArgs {
+    pub pcap: PathBuf,
+    pub flow_id: u64,
+    #[arg(long, help = "Only this HTTP exchange of the flow")]
+    pub exchange: Option<usize>,
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+// Копия перечисления Severity для командной строки. Свой тип нужен потому, что `ValueEnum` — трейт
+// из clap, а `Severity` живёт в библиотеке detect, которая про clap знать не должна: тащить
+// зависимость от разборщика аргументов в библиотеку анализа ради одного derive неправильно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MinSeverity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+// Перевод «тип CLI -> тип библиотеки». Реализовать `From` здесь можно: orphan rule требует, чтобы
+// либо трейт, либо хотя бы один из типов был объявлен в текущем крейте, а MinSeverity — наш (лекция
+// 4). match исчерпывающий: если в один из типов добавят вариант, компилятор укажет сюда.
+impl From<MinSeverity> for flagsight_detect::Severity {
+    fn from(value: MinSeverity) -> Self {
+        match value {
+            MinSeverity::Info => Self::Info,
+            MinSeverity::Low => Self::Low,
+            MinSeverity::Medium => Self::Medium,
+            MinSeverity::High => Self::High,
+            MinSeverity::Critical => Self::Critical,
+        }
+    }
 }
 
 // Общие настройки таблицы потоков. Вынесены в отдельную структуру и подключаются в несколько
@@ -97,8 +181,20 @@ pub struct LiveArgs {
     pub filter: Option<String>,
     #[arg(long)]
     pub port: Option<u16>,
-    #[arg(long)]
+    // Внимание: с этапа 2 в режиме `live --json` печатаются срабатывания (Alert) в формате JSON
+    // Lines, а не потоки — текст справки здесь отстаёт от поведения (см. main::live и emit_alerts).
+    #[arg(long, help = "Print flows as JSON lines instead of alerts")]
     pub json: bool,
+    // Этап 2: отчёт при выходе, порог серьёзности, число потоков-анализаторов и опции правил — те
+    // же, что у `analyze`.
+    #[arg(long, help = "Write a JSON report on exit")]
+    pub report: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = MinSeverity::Low)]
+    pub min_severity: MinSeverity,
+    #[arg(long)]
+    pub workers: Option<usize>,
+    #[command(flatten)]
+    pub rules: RulesArgs,
     #[command(flatten)]
     pub table: TableArgs,
 }

@@ -6,11 +6,12 @@
 #
 # Граф крейтов (стрелка = «зависит от»):
 #   flagsight (apps/flagsight, бинарник: CLI, потоки, вывод)
+#      |-> flagsight-detect   (этап 2: признаки, правила, детекторы) -> flagsight-flow, -proto
 #      |-> flagsight-flow     (сборка TCP-потоков из пакетов)   -> flagsight-proto
 #      |-> flagsight-capture  (чтение pcap/pcapng/живой захват)  -> flagsight-proto
 #      `-> flagsight-proto    (zero-copy парсеры протоколов)
 # Зависимости направлены строго «вниз»: proto ни о ком не знает, capture и flow не знают друг о
-# друге, всё вместе собирает только приложение.
+# друге, detect знает про flow и proto, но не про capture; всё вместе собирает только приложение.
 
 # У всех участников общий Cargo.lock и общий каталог target/, поэтому версии зависимостей
 # согласованы, а сборка не дублируется.
@@ -23,11 +24,12 @@ members = [
     "crates/proto",
     "crates/capture",
     "crates/flow",
+    "crates/detect",
     "apps/flagsight",
 ]
 
 # Общие поля пакетов. В крейтах на них ссылаются как `version.workspace = true`, чтобы не
-# повторять одно и то же четыре раза.
+# повторять одно и то же в каждом из пяти крейтов.
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -46,6 +48,7 @@ flagsight-proto = { path = "crates/proto" }
 # приложение включает `live` явно, а тестам крейта flow libpcap вообще не нужен.
 flagsight-capture = { path = "crates/capture", default-features = false }
 flagsight-flow = { path = "crates/flow" }
+flagsight-detect = { path = "crates/detect" }
 # thiserror — derive-макрос для типов ошибок в библиотеках; anyhow — «любая ошибка + контекст» для
 # приложения (лекция 5, слайды «thiserror для библиотек» и «anyhow для приложений»).
 thiserror = "2"
@@ -53,7 +56,8 @@ anyhow = "1"
 # clap — разбор аргументов командной строки; feature "derive" позволяет описать CLI обычными
 # структурами с атрибутами.
 clap = { version = "4", features = ["derive"] }
-# serde/serde_json — сериализация: `flows --json` печатает каждый поток одной JSON-строкой.
+# serde/serde_json — сериализация: `flows --json` печатает каждый поток одной JSON-строкой; с
+# этапа 2 через serde ещё и читаются правила (Deserialize) и пишется JSON-отчёт.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # flate2 — распаковка gzip/deflate в телах HTTP-ответов.
@@ -66,6 +70,11 @@ md-5 = "0.10"
 pcap = "2"
 # ctrlc — кроссплатформенный обработчик Ctrl-C (SIGINT).
 ctrlc = "3"
+# Этап 2. regex — регулярные выражения с гарантией линейного времени (формат флага, оператор
+# `matches` в правилах). serde_norway — разбор YAML для rules.yaml: поддерживаемый форк serde_yaml,
+# который автор перевёл в архив.
+regex = "1"
+serde_norway = "0.9"
 
 # Общая политика линтеров для всех крейтов (лекция 5, слайд про workspace.lints). Крейт подключает
 # её строкой `[lints] workspace = true`.

@@ -1,0 +1,37 @@
+# Крейт flagsight-detect — второй этап: «запрос под микроскопом». Из собранного соединения (Flow из
+# крейта flow) он извлекает набор признаков (features), проверяет по ним правила из rules.yaml и
+# запускает детекторы, которые выдают срабатывания (Alert).
+#
+# Как и остальные библиотечные крейты, он не знает ни про потоки ОС, ни про печать, ни про командную
+# строку: на входе `&Flow`, на выходе значения. Поэтому всё здесь тестируется обычными unit-тестами.
+
+[package]
+name = "flagsight-detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Зависимости направлены «вниз»: detect знает про flow и proto, а они про него — нет.
+flagsight-proto.workspace = true
+flagsight-flow.workspace = true
+# thiserror — точные типы ошибок библиотеки (RuleError, RuleProblem), как и в proto/capture (лекция
+# 5; лонгрид 07 «Ошибка как публичный контракт»).
+thiserror.workspace = true
+# regex — регулярные выражения: формат флага и оператор `matches` в правилах. Крейт гарантирует
+# линейное время поиска (без катастрофического backtracking), что важно: и шаблон, и текст частично
+# контролирует противник.
+regex.workspace = true
+# serde — каркас сериализации; serde_norway — разбор YAML (поддерживаемый форк заброшенного
+# serde_yaml); serde_json — разбор JSON-тел запросов при извлечении параметров.
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+
+[dev-dependencies]
+# capture нужен только интеграционному тесту (прочитать pcap). В dev-dependencies он не попадает в
+# граф зависимостей самой библиотеки: detect по-прежнему не знает, откуда берутся пакеты.
+flagsight-capture.workspace = true
+
+[lints]
+workspace = true

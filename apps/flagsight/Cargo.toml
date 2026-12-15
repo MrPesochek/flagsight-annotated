@@ -19,6 +19,8 @@ live = ["flagsight-capture/live"]
 flagsight-proto.workspace = true
 flagsight-capture.workspace = true
 flagsight-flow.workspace = true
+# Этап 2: признаки, правила и детекторы.
+flagsight-detect.workspace = true
 # anyhow — только в приложении: здесь ошибку уже не разбирают по вариантам, а показывают человеку
 # с контекстом. В библиотеках — thiserror (лекция 5; лонгрид 07 «Ошибка как публичный контракт»).
 anyhow.workspace = true

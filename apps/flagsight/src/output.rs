@@ -5,12 +5,15 @@
 
 use std::borrow::Cow;
 
+use flagsight_detect::{Alert, Severity, Subject, SubjectKind};
 use flagsight_flow::{AppProto, Direction, Flow, FlowState, http_exchanges};
+use flagsight_proto::Timestamp;
 use flagsight_proto::http::Header;
 use flagsight_proto::tls::ClientHello;
 use serde::Serialize;
 
 use crate::pipeline::Stats;
+use crate::report::Collector;
 
 // Краткая сводка о потоке — то, что печатается в таблице или в JSON. В отличие от Flow не
 // содержит данных соединения и занимает мало памяти.
@@ -290,6 +293,86 @@ fn print_segments(flow: &Flow, max: usize) {
         println!("[{}] {} {} bytes", d.ts, d.dir.arrow(), d.data.len());
         print_body(&d.data, max);
         println!();
+    }
+}
+
+// Одна строка на срабатывание: метка серьёзности, время, соединение (и номер HTTP-обмена через
+// `#`), стороны, правило, сообщение.
+pub fn print_alert(alert: &Alert) {
+    // Метки одинаковой ширины, чтобы столбцы не «плясали».
+    let tag = match alert.severity {
+        Severity::Critical => "CRIT",
+        Severity::High => "HIGH",
+        Severity::Medium => "MED ",
+        Severity::Low => "LOW ",
+        Severity::Info => "INFO",
+    };
+    let at = match alert.subject {
+        SubjectKind::Http { index } => format!("#{index}"),
+        SubjectKind::Stream | SubjectKind::Datagrams => String::new(),
+    };
+    println!(
+        "[{tag}] {}  flow {}{at}  {} -> {}  {}: {}",
+        // В Alert время хранится дробными секундами (удобно для JSON); для печати возвращаемся к
+        // микросекундам и пользуемся Display у Timestamp. `as u64` для f64 — насыщающее
+        // преобразование: отрицательное или NaN даст 0, паники не будет.
+        Timestamp((alert.ts * 1e6) as u64),
+        alert.flow_id,
+        alert.client,
+        alert.server,
+        alert.rule,
+        alert.message,
+    );
+}
+
+// Итоговая сводка — в stderr, как и вся служебная информация: stdout остаётся чистым для
+// срабатываний.
+pub fn print_alert_summary(collector: &Collector) {
+    eprintln!();
+    eprintln!("alerts by rule:");
+    for (rule, count) in collector.by_rule() {
+        eprintln!("  {count:>6}  {rule}");
+    }
+    let leaks: Vec<_> = collector.leaks().collect();
+    if !leaks.is_empty() {
+        eprintln!("flag leaks: {}", leaks.len());
+        for alert in leaks {
+            eprintln!(
+                "  flow {:>6}  {}  {}",
+                alert.flow_id, alert.client, alert.message
+            );
+        }
+    }
+}
+
+// Печать объекта анализа для `inspect`: заголовок и признаки, сгруппированные по префиксу имени.
+pub fn print_subject(subject: &Subject<'_>) {
+    // match по паре (вид, обмен). Последняя ветка `_` формально нужна для сочетания «Http без
+    // обмена», которого extract не создаёт.
+    let title = match (&subject.kind, &subject.exchange) {
+        (SubjectKind::Http { index }, Some(ex)) => format!(
+            "http exchange #{index}: {} {} -> {}",
+            ex.request.method,
+            ex.request.target,
+            ex.response.as_ref().map_or(0, |r| r.status)
+        ),
+        (SubjectKind::Stream, _) => "tcp stream".to_string(),
+        (SubjectKind::Datagrams, _) => "udp datagrams".to_string(),
+        _ => "subject".to_string(),
+    };
+    println!("== {title}  at {}", subject.ts);
+    // Признаки идут из BTreeMap по алфавиту, поэтому одинаковые префиксы стоят подряд: достаточно
+    // помнить текущую группу и печатать заголовок при её смене.
+    let mut group = "";
+    for (name, value) in subject.features.iter() {
+        let prefix = name.split('.').next().unwrap_or(name);
+        if prefix != group {
+            group = prefix;
+            println!("  [{group}]");
+        }
+        // `{name:<28}` — выровнять влево в поле шириной 28; значение печатается через Display у
+        // Value.
+        println!("    {name:<28} {value}");
     }
 }
 
