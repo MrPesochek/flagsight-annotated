@@ -1,0 +1,19 @@
+[package]
+name = "flagsight-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flagsight-proto.workspace = true
+flagsight-flow.workspace = true
+flagsight-profile.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flagsight-capture.workspace = true
+
+[lints]
+workspace = true

@@ -4,7 +4,9 @@ members = [
     "crates/proto",
     "crates/capture",
     "crates/flow",
+    "crates/profile",
     "crates/detect",
+    "crates/chain",
     "apps/flagsight",
 ]
 
@@ -19,6 +21,8 @@ flagsight-proto = { path = "crates/proto" }
 flagsight-capture = { path = "crates/capture", default-features = false }
 flagsight-flow = { path = "crates/flow" }
 flagsight-detect = { path = "crates/detect" }
+flagsight-profile = { path = "crates/profile" }
+flagsight-chain = { path = "crates/chain" }
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

@@ -264,9 +264,12 @@ dependencies = [
  "clap",
  "ctrlc",
  "flagsight-capture",
+ "flagsight-chain",
  "flagsight-detect",
  "flagsight-flow",
+ "flagsight-profile",
  "flagsight-proto",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -281,11 +284,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flagsight-chain"
+version = "0.1.0"
+dependencies = [
+ "flagsight-capture",
+ "flagsight-flow",
+ "flagsight-profile",
+ "flagsight-proto",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flagsight-detect"
 version = "0.1.0"
 dependencies = [
  "flagsight-capture",
  "flagsight-flow",
+ "flagsight-profile",
  "flagsight-proto",
  "regex",
  "serde",
@@ -300,6 +317,18 @@ version = "0.1.0"
 dependencies = [
  "flagsight-capture",
  "flagsight-proto",
+]
+
+[[package]]
+name = "flagsight-profile"
+version = "0.1.0"
+dependencies = [
+ "flagsight-flow",
+ "flagsight-proto",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
