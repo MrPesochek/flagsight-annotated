@@ -1,0 +1,16 @@
+# Слой приложения: сценарии (use cases). Зависит от домена, но не от инфраструктуры.
+
+[package]
+name = "flagsight-application"
+description = "Use cases of flagsight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flagsight-domain.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
