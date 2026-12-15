@@ -260,3 +260,25 @@ pub fn run(
     }
     Ok(stats)
 }
+
+// Этап 3: прочитать файл и вернуть ВСЕ его соединения одним вектором, по порядку номеров. Командам
+// `learn`, `chain` и `ban` нужен весь дамп сразу: эталон и цепочки строятся по совокупности
+// соединений, а не по одному. Цена — весь дамп в памяти; для живого захвата этот путь не годится.
+pub fn collect_flows(
+    path: &std::path::Path,
+    args: &TableArgs,
+) -> anyhow::Result<(Vec<Flow>, Stats)> {
+    let source = flagsight_capture::open_file(path)
+        // Два шага: CaptureError превращается в anyhow::Error, затем к ней добавляется контекст.
+        // Это то же самое, что `.with_context(..)` в других местах, только записанное вручную.
+        .map_err(anyhow::Error::from)
+        .map_err(|e| e.context(format!("cannot open {}", path.display())))?;
+    let mut flows = Vec::new();
+    // Замыкание-приёмник складывает соединения в вектор — захватывает `flows` по `&mut`. После
+    // возврата из `run` заимствование закончено, и вектор снова наш.
+    let stats = run(source, flow_config(args), Clock::Capture, |flow| {
+        flows.push(flow)
+    })?;
+    flows.sort_by_key(|f| f.id);
+    Ok((flows, stats))
+}

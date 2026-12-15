@@ -6,12 +6,15 @@
 #
 # Граф крейтов (стрелка = «зависит от»):
 #   flagsight (apps/flagsight, бинарник: CLI, потоки, вывод)
-#      |-> flagsight-detect   (этап 2: признаки, правила, детекторы) -> flagsight-flow, -proto
+#      |-> flagsight-chain    (этап 3: цепочки атак)   -> flagsight-profile, -flow, -proto
+#      |-> flagsight-detect   (этап 2: признаки, правила, детекторы) -> -profile, -flow, -proto
+#      |-> flagsight-profile  (этап 3: отпечатки клиентов, эталон чекера) -> flagsight-flow, -proto
 #      |-> flagsight-flow     (сборка TCP-потоков из пакетов)   -> flagsight-proto
 #      |-> flagsight-capture  (чтение pcap/pcapng/живой захват)  -> flagsight-proto
 #      `-> flagsight-proto    (zero-copy парсеры протоколов)
 # Зависимости направлены строго «вниз»: proto ни о ком не знает, capture и flow не знают друг о
 # друге, detect знает про flow и proto, но не про capture; всё вместе собирает только приложение.
+# profile стоит ниже detect и chain: оба пользуются отпечатками, но друг о друге не знают.
 
 # У всех участников общий Cargo.lock и общий каталог target/, поэтому версии зависимостей
 # согласованы, а сборка не дублируется.
@@ -24,12 +27,16 @@ members = [
     "crates/proto",
     "crates/capture",
     "crates/flow",
+    # Этап 3: profile — отпечатки клиентов и эталон чекера; chain — цепочки атак. Порядок в списке
+    # значения не имеет, но повторяет порядок зависимостей.
+    "crates/profile",
     "crates/detect",
+    "crates/chain",
     "apps/flagsight",
 ]
 
 # Общие поля пакетов. В крейтах на них ссылаются как `version.workspace = true`, чтобы не
-# повторять одно и то же в каждом из пяти крейтов.
+# повторять одно и то же в каждом из семи крейтов.
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -49,6 +56,10 @@ flagsight-proto = { path = "crates/proto" }
 flagsight-capture = { path = "crates/capture", default-features = false }
 flagsight-flow = { path = "crates/flow" }
 flagsight-detect = { path = "crates/detect" }
+# Этап 3. Зависимости: profile -> flow, proto; detect -> profile; chain -> profile, flow, proto.
+# Крейты detect и chain друг о друге не знают.
+flagsight-profile = { path = "crates/profile" }
+flagsight-chain = { path = "crates/chain" }
 # thiserror — derive-макрос для типов ошибок в библиотеках; anyhow — «любая ошибка + контекст» для
 # приложения (лекция 5, слайды «thiserror для библиотек» и «anyhow для приложений»).
 thiserror = "2"

@@ -54,6 +54,7 @@ use anyhow::Context;
 use flagsight_capture::PacketSource;
 use flagsight_detect::{Alert, ClientTracker, Engine, RuleSet};
 use flagsight_flow::{Flow, FlowConfig};
+use flagsight_profile::Baseline;
 
 use crate::cli::RulesArgs;
 use crate::output::FlowSummary;
@@ -114,10 +115,39 @@ pub fn load_engine(args: &RulesArgs) -> anyhow::Result<Engine> {
     if let Some(regex) = &args.flag_regex {
         rules.flag_regex = regex.clone();
     }
-    // `?` внутри `Ok(..)` — преобразование типа ошибки: Engine::new возвращает `Result<_,
-    // RuleError>`, а функция — `anyhow::Result`; `?` вызывает `From` для ошибки, `Ok` заворачивает
-    // успех обратно.
-    Ok(Engine::new(rules)?)
+    // `?` преобразует тип ошибки: Engine::new возвращает `Result<_, RuleError>`, а функция —
+    // `anyhow::Result`; `?` вызывает `From` для ошибки.
+    //
+    // Этап 3: если задан эталон чекера, он подключается к движку. `match` здесь — выражение: в
+    // обеих ветках получается `Engine`. Написать `if let Some(b) = .. { engine =
+    // engine.with_baseline(b) }` тоже можно, но `with_baseline` забирает движок по значению —
+    // запись через match обходится без изменяемой переменной.
+    let engine = Engine::new(rules)?;
+    Ok(match load_baseline(args)? {
+        Some(baseline) => engine.with_baseline(baseline),
+        None => engine,
+    })
+}
+
+// Загрузить эталон, если он задан. Тип результата — `Result<Option<Baseline>>` — различает три
+// исхода: опции нет (`Ok(None)`), файл прочитан (`Ok(Some(..))`), файл задан, но не читается
+// (`Err`).
+//
+// Цепочка по шагам:
+// - `args.baseline` — `Option<PathBuf>`; `as_deref()` даёт `Option<&Path>`, не забирая путь;
+// - `map(..)` применяет загрузку к пути и даёт `Option<Result<Baseline, _>>` — «возможно, результат
+//   загрузки»;
+// - `transpose()` меняет обёртки местами: `Option<Result<T, E>>` -> `Result<Option<T>, E>`. None
+//   становится `Ok(None)`, `Some(Ok(b))` — `Ok(Some(b))`, `Some(Err(e))` — `Err(e)`.
+// Без `transpose` пришлось бы писать match на три ветки.
+//
+// `with_context` добавляет к BaselineError пояснение; сама ошибка (с путём и причиной) остаётся в
+// цепочке, и anyhow напечатает её целиком (лонгрид 07 «Ошибка как публичный контракт»).
+pub fn load_baseline(args: &RulesArgs) -> anyhow::Result<Option<Baseline>> {
+    args.baseline
+        .as_deref()
+        .map(|path| Baseline::load(path).with_context(|| "cannot load checker baseline"))
+        .transpose()
 }
 
 // Число потоков-анализаторов: заданное пользователем либо число ядер (если его не удалось узнать —
@@ -276,11 +306,15 @@ fn worker(
 }
 
 // Поток горячей перезагрузки правил (только в `live`). Здесь обычный `thread::spawn`: поток живёт
-// «сам по себе» до сигнала остановки, поэтому всем, чем пользуется, он владеет — путь, строка,
-// копии двух Arc перемещаются в замыкание (`move`).
+// «сам по себе» до сигнала остановки, поэтому всем, чем пользуется, он владеет — копия опций
+// правил (`RulesArgs`) и копии двух Arc перемещаются в замыкание (`move`).
+//
+// С этапа 3 функция принимает `RulesArgs` целиком, а не путь и строку по отдельности: опций стало
+// три (добавился `--baseline`), и при перезагрузке новый движок должен получить и эталон чекера.
+// Следит поток по-прежнему только за файлом правил: изменение одного файла эталона перезагрузку
+// не вызывает.
 pub fn spawn_reloader(
-    path: PathBuf,
-    args_flag: Option<String>,
+    args: RulesArgs,
     engine: SharedEngine,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -288,11 +322,11 @@ pub fn spawn_reloader(
         // Время изменения файла. `and_then` сцепляет две операции, возвращающие io::Result; `.ok()`
         // превращает Result в Option — если файла нет, получится None.
         let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let mut last: Option<SystemTime> = modified(&path);
+        let mut last: Option<SystemTime> = modified(&args.rules);
         // Тот же атомарный флаг остановки, что у захвата (Ctrl-C).
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(RELOAD_CHECK);
-            let current = modified(&path);
+            let current = modified(&args.rules);
             // Файл не менялся. Сравниваются `Option<SystemTime>`: «был и исчез» или «появился» —
             // тоже изменение.
             if current == last {
@@ -301,10 +335,6 @@ pub fn spawn_reloader(
             // Запоминаем время сразу, до попытки загрузки: если новый файл с ошибкой, сообщение об
             // этом появится один раз, а не каждые две секунды.
             last = current;
-            let args = RulesArgs {
-                rules: path.clone(),
-                flag_regex: args_flag.clone(),
-            };
             // Главное свойство перезагрузки: новый движок сначала полностью строится и проверяется,
             // и только при успехе подменяет старый. Ошибка в файле (в том числе недописанный
             // редактором файл) не оставляет анализатор без правил.
@@ -315,7 +345,10 @@ pub fn spawn_reloader(
                     // записывает новое значение на место старого; старый `Arc<Engine>` при этом
                     // уничтожается (а сам движок — когда его отпустит последний анализатор).
                     *engine.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new);
-                    eprintln!("rules reloaded: {count} rules from {}", path.display());
+                    eprintln!(
+                        "rules reloaded: {count} rules from {}",
+                        args.rules.display()
+                    );
                 }
                 // `{e:#}` — «альтернативный» формат anyhow: ошибка вместе с цепочкой причин в одну
                 // строку.

@@ -128,7 +128,9 @@ def stage1(path):
 #
 # Сетевые «почерки»: порядок TCP-опций в SYN, TTL и размер окна у чекера и у двух атакующих разные —
 # по ним их можно различать, даже когда User-Agent одинаковый (python-requests). У сканера опции как
-# у чекера, но другой TTL и другие HTTP-заголовки.
+# у чекера, но другой TTL и другие HTTP-заголовки. С этапа 3 у второго атакующего свой почерк (curl,
+# TTL 59, окно 64240): иначе два атакующих имели бы одинаковый отпечаток и анализатор цепочек
+# склеил бы их в одного участника.
 SERVICE = "10.60.1.2"
 CHECKER_OPTS = [("MSS", 1460), ("SAckOK", b""), ("Timestamp", (1, 0)), ("NOP", None), ("WScale", 7)]
 CHECKER_HEADERS = ["User-Agent: python-requests/2.31.0", "Accept-Encoding: gzip, deflate", "Accept: */*", "Connection: keep-alive"]
@@ -187,7 +189,7 @@ def checker(p, ip, port, t, user, note_flag, note_id):
 
 
 # Чекер проверяет флаг: вход и чтение своей заметки. Флаг идёт В ОТВЕТЕ — для анализатора это
-# выглядит так же, как кража (отличать чекер — задача этапа 3).
+# выглядит так же, как кража (отличает чекер этап 3 — по отпечатку, см. crates/profile).
 def checker_get(p, ip, port, t, user, note_flag, note_id):
     c = Http(p, ip, port, t, 62, 64240, CHECKER_OPTS, CHECKER_HEADERS)
     sid = f"{random.getrandbits(64):016x}"
@@ -240,8 +242,9 @@ def game(path):
 
     t = t0 + 210
     # Атакующий 2 — SQL-инъекция в параметре поиска (`x' union select text,1 from notes--`,
-    # URL-кодированная); в ответе флаг четвёртого раунда.
-    s = Http(p, "10.60.6.2", 52000, t, 61, 29200, ATTACKER_OPTS, attacker_headers)
+    # URL-кодированная); в ответе флаг четвёртого раунда. Этап 3: у него свой почерк — curl, TTL 59,
+    # окно 64240 (раньше он использовал те же заголовки, что и первый атакующий).
+    s = Http(p, "10.60.6.2", 52000, t, 59, 64240, ATTACKER_OPTS, ["User-Agent: curl/8.5.0", "Accept: */*"])
     q = "q=x%27%20union%20select%20text,1%20from%20notes--"
     s.call("GET", f"/search?{q}", resp(f'[{{"text":"{notes[103]}"}}]'.encode()))
     s.close()

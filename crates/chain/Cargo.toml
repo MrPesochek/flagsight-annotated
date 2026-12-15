@@ -1,0 +1,32 @@
+# Крейт flagsight-chain — третий этап: восстановление цепочки атаки. Отдельное срабатывание говорит
+# «в этом ответе ушёл флаг»; цепочка показывает, КАК до него дошли: какие запросы тот же клиент
+# сделал перед этим и какие значения из ответов (cookie, идентификаторы) подставил в следующие
+# запросы. По цепочке видно, какую уязвимость закрывать.
+#
+# Крейт — чистая библиотека: на входе срез собранных соединений, на выходе структуры для печати и
+# JSON.
+
+[package]
+name = "flagsight-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# profile нужен, чтобы посчитать отпечаток соединения и спросить эталон «это чекер?».
+flagsight-proto.workspace = true
+flagsight-flow.workspace = true
+flagsight-profile.workspace = true
+# regex — шаблон флага и разбор HTML в ответах; serde — отчёт сериализуется; serde_json — здесь не
+# только вывод: JSON-ответы сервиса разбираются в дерево, чтобы достать из них значения.
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Только для интеграционного теста (tests/game.rs читает демо-дамп). Сама библиотека про захват не
+# знает.
+flagsight-capture.workspace = true
+
+[lints]
+workspace = true

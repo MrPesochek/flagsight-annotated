@@ -21,6 +21,11 @@ flagsight-capture.workspace = true
 flagsight-flow.workspace = true
 # Этап 2: признаки, правила и детекторы.
 flagsight-detect.workspace = true
+# Этап 3: эталон чекера, цепочки атак. regex приложению нужен напрямую: команды `learn` и `chain`
+# сами компилируют шаблон флага, чтобы передать его в библиотеки.
+flagsight-profile.workspace = true
+flagsight-chain.workspace = true
+regex.workspace = true
 # anyhow — только в приложении: здесь ошибку уже не разбирают по вариантам, а показывают человеку
 # с контекстом. В библиотеках — thiserror (лекция 5; лонгрид 07 «Ошибка как публичный контракт»).
 anyhow.workspace = true

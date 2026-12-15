@@ -16,6 +16,7 @@
 use std::sync::{Arc, Mutex};
 
 use flagsight_flow::Flow;
+use flagsight_profile::Baseline;
 use regex::bytes::Regex;
 
 use crate::clients::ClientTracker;
@@ -67,8 +68,23 @@ impl Engine {
         })
     }
 
+    // Этап 3: подключить эталон чекера. Приём «строитель» (builder): метод принимает `self` ПО
+    // ЗНАЧЕНИЮ (`mut self` — забирает движок и может его менять), изменяет и возвращает обратно.
+    // Отсюда цепочки вида `Engine::new(rules)?.with_baseline(b)`. Пока движок строится, он
+    // принадлежит одному владельцу, и менять его безопасно; после того как он завёрнут в Arc и
+    // роздан потокам, изменить его уже нельзя — такого метода с `&self` просто нет (лекция 3
+    // «Строитель»; лекция 12).
+    //
+    // Эталон заворачивается в `Arc`: он не меняется после загрузки, а Extractor хранит его как
+    // `Option<Arc<Baseline>>`.
+    pub fn with_baseline(mut self, baseline: Baseline) -> Self {
+        self.extractor.set_baseline(Arc::new(baseline));
+        self
+    }
+
     // Добавить свой детектор — тот же приём «строителя» с `self` по значению:
-    // `Engine::new(rules)?.with_detector(Box::new(MyDetector))`. Задел на следующие этапы.
+    // `Engine::new(rules)?.with_detector(Box::new(MyDetector))`. Задел на будущее: в проекте пока
+    // не вызывается.
     pub fn with_detector(mut self, detector: Box<dyn Detector>) -> Self {
         self.detectors.push(detector);
         self

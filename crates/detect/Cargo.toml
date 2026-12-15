@@ -12,9 +12,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Зависимости направлены «вниз»: detect знает про flow и proto, а они про него — нет.
+# Зависимости направлены «вниз»: detect знает про flow, proto и profile, а они про него — нет.
 flagsight-proto.workspace = true
 flagsight-flow.workspace = true
+# Этап 3: отпечаток клиента и эталон чекера — для признаков `fp.*`.
+flagsight-profile.workspace = true
 # thiserror — точные типы ошибок библиотеки (RuleError, RuleProblem), как и в proto/capture (лекция
 # 5; лонгрид 07 «Ошибка как публичный контракт»).
 thiserror.workspace = true

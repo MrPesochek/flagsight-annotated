@@ -21,6 +21,16 @@
 //!   событие A/D: либо чекер проверяет, что флаг на месте, либо его только что украли.
 //! - `dns.*` — длина имени и энтропия метки: признаки DNS-туннеля (вывоз данных в именах).
 //! - `client.*` — поведение клиента за всё время наблюдения (см. clients.rs).
+//! - `fp.*` (этап 3) — отпечаток клиента и его сходство с эталоном чекера: `fp.id`,
+//!   `fp.checker_score`, `fp.is_checker` (см. крейт profile).
+//! - `fp.*` (этап 3) — отпечаток клиента и его сходство с эталоном чекера: `fp.id`,
+//!   `fp.checker_score`, `fp.is_checker` (см. крейт profile).
+//! - `fp.*` (этап 3) — отпечаток клиента и его сходство с эталоном чекера: `fp.id`,
+//!   `fp.checker_score`, `fp.is_checker` (см. крейт profile).
+//! - `fp.*` (этап 3) — отпечаток клиента и его сходство с эталоном чекера: `fp.id`,
+//!   `fp.checker_score`, `fp.is_checker` (см. крейт profile).
+//! - `fp.*` (этап 3) — отпечаток клиента и его сходство с эталоном чекера: `fp.id`,
+//!   `fp.checker_score`, `fp.is_checker` (см. крейт profile).
 //!
 //! Владение. `extract` принимает `&'a Flow` и возвращает `Vec<Subject<'a>>`: признаки и разобранные
 //! HTTP-обмены заимствуют байты потока и не могут его пережить — это проверяет компилятор (лекция
@@ -29,13 +39,16 @@
 use std::borrow::Cow;
 // Mutex с трекером клиентов приходит сюда по ссылке; MutexGuard — «пропуск» к данным, пока он жив,
 // блокировка удерживается; PoisonError нужен для обработки «отравленного» мьютекса (см. `lock`
-// внизу файла).
-use std::sync::{Mutex, MutexGuard, PoisonError};
+// внизу файла). Arc — для эталона чекера (этап 3).
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use flagsight_flow::{AppProto, Direction, Flow, HttpExchange, L4, http_exchanges};
+// Этап 3: функции разбора заголовков переехали в крейт profile и импортируются оттуда.
+use flagsight_profile::fingerprint::{header_case, header_order};
+use flagsight_profile::{Baseline, Fingerprint, Verdict};
 use flagsight_proto::Timestamp;
 use flagsight_proto::dns::DnsMessage;
-use flagsight_proto::http::{Header, HttpRequest};
+use flagsight_proto::http::HttpRequest;
 // `regex::bytes::Regex` ищет по `&[u8]`, а не по `&str`: флаг надо находить и в бинарном потоке,
 // который не является корректным UTF-8.
 use regex::bytes::Regex;
@@ -108,6 +121,11 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "client.distinct_paths",
     "client.error_ratio",
     "client.rate_per_min",
+    // Этап 3: признаки отпечатка клиента. Их, как и остальные, можно использовать в rules.yaml —
+    // например, правило на конкретный `fp.id`.
+    "fp.id",
+    "fp.checker_score",
+    "fp.is_checker",
 ];
 
 // Заголовки, которые шлют обычные браузеры и HTTP-библиотеки. Всё остальное считается
@@ -170,11 +188,23 @@ pub struct Subject<'a> {
 // каждый запрос.
 pub struct Extractor {
     flag: Regex,
+    // Эталон чекера, если его передали (`--baseline`). None — эталона нет, чекером не считается
+    // никто.
+    baseline: Option<Arc<Baseline>>,
 }
 
 impl Extractor {
     pub fn new(flag: Regex) -> Self {
-        Self { flag }
+        Self {
+            flag,
+            baseline: None,
+        }
+    }
+
+    // Вызывается из `Engine::with_baseline`, пока движок ещё строится и принадлежит одному
+    // владельцу — поэтому хватает обычного `&mut self`, без блокировок.
+    pub fn set_baseline(&mut self, baseline: Arc<Baseline>) {
+        self.baseline = Some(baseline);
     }
 
     pub fn flag_regex(&self) -> &Regex {
@@ -205,6 +235,8 @@ impl Extractor {
         // Сетевые признаки одинаковы для всех объектов одного соединения — считаем их один раз.
         let mut base = FeatureSet::default();
         net_features(flow, &mut base);
+        // Этап 3: признаки отпечатка — тоже общие для всех объектов соединения.
+        self.fingerprint_features(flow, &mut base);
 
         // HTTP-обмены есть только у TCP-потока, опознанного как HTTP. `http_exchanges` (этап 1)
         // возвращает обмены, заимствующие данные потока. Список может оказаться пустым, хотя поток
@@ -298,6 +330,24 @@ impl Extractor {
         }]
     }
 
+    // Признаки `fp.*`: идентификатор отпечатка, сходство с эталоном чекера и готовый ответ «это
+    // чекер».
+    //
+    // `self.baseline.as_ref()` превращает `&Option<Arc<Baseline>>` в `Option<&Arc<Baseline>>`.
+    // `map_or(значение_для_None, функция_для_Some)`: без эталона вердикт — `Unknown` со сходством
+    // 0. Отпечаток строится на каждое соединение заново (в том числе разбирается первый
+    // HTTP-запрос) — это повторная работа: HTTP-обмены чуть ниже разбираются ещё раз.
+    fn fingerprint_features(&self, flow: &Flow, fs: &mut FeatureSet<'_>) {
+        let fingerprint = Fingerprint::from_flow(flow);
+        let verdict = self
+            .baseline
+            .as_ref()
+            .map_or(Verdict::Unknown { best: 0.0 }, |b| b.classify(&fingerprint));
+        fs.set("fp.id", fingerprint.id());
+        fs.set("fp.checker_score", verdict.score());
+        fs.set("fp.is_checker", verdict.is_checker());
+    }
+
     // Признаки одного HTTP-обмена. Обратите внимание на сигнатуру: `ex: &HttpExchange<'a>` и `fs:
     // &mut FeatureSet<'a>` — в набор можно класть строки, живущие `'a` (то есть срезы потока), хотя
     // сама ссылка `ex` живёт короче. Это возможно, потому что поля запроса (`method`, `target`,
@@ -317,6 +367,11 @@ impl Extractor {
         // самописного эксплойта они разные, и подделывают их редко. В A/D по ним видно, что
         // «браузер» на самом деле скрипт, или что два разных IP используют один и тот же
         // инструмент.
+        //
+        // С этапа 3 обе функции живут в крейте profile (fingerprint.rs): отпечаток клиента и эти
+        // признаки должны считаться одним кодом. Заодно изменилось значение `http.header_order`:
+        // из него исключены «переменчивые» заголовки (Content-Length, Content-Type, Cookie,
+        // Authorization и др.), чтобы GET и POST одного клиента давали одну строку.
         fs.set("http.header_order", header_order(&req.headers));
         fs.set("http.header_case", header_case(&req.headers));
         fs.set(
@@ -544,40 +599,6 @@ fn datagram_bytes(flow: &Flow) -> (Vec<u8>, Vec<u8>) {
     (up, down)
 }
 
-// Имена заголовков в нижнем регистре через запятую, в порядке следования.
-pub fn header_order(headers: &[Header<'_>]) -> String {
-    headers
-        .iter()
-        .map(|h| h.name.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-// Стиль регистра имён: `lower` (так пишут HTTP/2-подобные клиенты и некоторые библиотеки),
-// `canonical` (`User-Agent` — каждая часть с заглавной) или `mixed`. Результат — `&'static str`:
-// одна из трёх строк-литералов.
-pub fn header_case(headers: &[Header<'_>]) -> &'static str {
-    // Два локальных замыкания-предиката; они ничего не захватывают и нужны только ради читаемости.
-    let is_lower = |name: &str| !name.chars().any(|c| c.is_ascii_uppercase());
-    let is_canonical = |name: &str| {
-        name.split('-').all(|part| {
-            let mut chars = part.chars();
-            // Часть имени между дефисами канонична, если первый символ заглавный (или части нет
-            // вовсе), а остальные не заглавные. `chars` — один итератор: `next()` забирает первый
-            // символ, `all` проверяет оставшиеся.
-            chars.next().is_none_or(|c| c.is_ascii_uppercase())
-                && chars.all(|c| !c.is_ascii_uppercase())
-        })
-    };
-    if headers.iter().all(|h| is_lower(h.name)) {
-        "lower"
-    } else if headers.iter().all(|h| is_canonical(h.name)) {
-        "canonical"
-    } else {
-        "mixed"
-    }
-}
-
 // Значения параметров запроса: из query string, из тела формы или из JSON. Результат — `Vec<Cow<'a,
 // str>>`: значения из строки запроса, которым не понадобилось декодирование, остаются срезами
 // потока.
@@ -644,22 +665,6 @@ fn content_type_mismatch(content_type: &str, body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Вспомогательная функция теста: заголовки из литералов (время жизни 'static).
-    fn headers(names: &[&'static str]) -> Vec<Header<'static>> {
-        names
-            .iter()
-            .map(|n| Header { name: n, value: "" })
-            .collect()
-    }
-
-    #[test]
-    fn header_case_classification() {
-        assert_eq!(header_case(&headers(&["host", "user-agent"])), "lower");
-        assert_eq!(header_case(&headers(&["Host", "User-Agent"])), "canonical");
-        assert_eq!(header_case(&headers(&["Host", "user-agent"])), "mixed");
-        assert_eq!(header_order(&headers(&["Host", "Accept"])), "host,accept");
-    }
 
     #[test]
     fn mismatch_detection() {

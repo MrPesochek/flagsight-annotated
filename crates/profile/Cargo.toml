@@ -1,0 +1,27 @@
+# Крейт flagsight-profile — третий этап: «почерк» клиента. Из соединения (Flow) он строит отпечаток
+# (Fingerprint) — набор сетевых и HTTP-примет, по которым клиентов можно различать независимо от
+# IP-адреса, — и хранит эталон чекера (Baseline): отпечатки, собранные в начале игры.
+#
+# Крейт стоит в графе зависимостей ниже detect: detect использует его, чтобы пометить запрос
+# признаком `fp.is_checker`, а chain — чтобы не считать чекер атакующим.
+
+[package]
+name = "flagsight-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# proto — разбор TLS ClientHello (JA3) и тип заголовка HTTP; flow — само соединение и HTTP-обмены.
+flagsight-proto.workspace = true
+flagsight-flow.workspace = true
+# thiserror — тип ошибки BaselineError (библиотека возвращает точные ошибки, лекция 5); serde и
+# serde_json — эталон сохраняется в JSON-файл и читается обратно; regex — шаблон флага: по нему
+# Learner находит тех, кто кладёт флаги.
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+
+[lints]
+workspace = true

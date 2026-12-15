@@ -1,4 +1,4 @@
-//! Точка входа приложения `flagsight`: разбор командной строки и семь команд.
+//! Точка входа приложения `flagsight`: разбор командной строки и десять команд.
 //!
 //! `flows` — таблица соединений из pcap-файла; `show` — подробности одного соединения
 //! (HTTP-обмены или сырые данные); `packets` — список пакетов, как в tcpdump; `analyze` (этап 2)
@@ -7,6 +7,10 @@
 //! (с этапа 2 — вместе с анализом и горячей перезагрузкой правил); `interfaces` — список
 //! интерфейсов.
 //!
+//! Этап 3: `learn` — собрать эталон чекера по началу дампа (learn.rs); `chain` — восстановить
+//! цепочки атак (chains.rs); `ban` — сгенерировать правила файрвола (ban.rs). У `analyze` появилась
+//! опция `--chains`, у всех команд анализа — `--baseline`.
+//!
 //! Это единственный крейт, где используется `anyhow`. В библиотеках ошибки — точные enum
 //! (thiserror), чтобы вызывающий мог их различать. В приложении ошибку уже никто не разбирает —
 //! её показывают человеку, поэтому важнее удобство и контекст («не могу открыть такой-то файл»),
@@ -14,21 +18,26 @@
 
 // Модули бинарного крейта: analysis — пул потоков-анализаторов и перезагрузка правил (этап 2),
 // cli — описание аргументов, output — печать, pipeline — поток захвата и конвейер сборки
-// соединений, report — накопление результатов и JSON-отчёт (этап 2).
+// соединений, report — накопление результатов и JSON-отчёт (этап 2). Этап 3: ban, chains, learn —
+// по модулю на команду; в каждом функция `run`, которую вызывает `main`.
 mod analysis;
+mod ban;
+mod chains;
 mod cli;
+mod learn;
 mod output;
 mod pipeline;
 mod report;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use flagsight_capture::open_file;
 use flagsight_proto::{Transport, decode};
 
+use flagsight_chain::{ChainConfig, attack_chains};
 use flagsight_detect::{Alert, ClientTracker, Severity, SubjectKind};
 
 use crate::analysis::SharedEngine;
@@ -54,6 +63,9 @@ fn main() -> anyhow::Result<()> {
         Command::Show(args) => show(args),
         Command::Packets(args) => packets(args),
         Command::Analyze(args) => analyze(args),
+        Command::Learn(args) => learn::run(args),
+        Command::Chain(args) => chains::run(args),
+        Command::Ban(args) => ban::run(args),
         Command::Inspect(args) => inspect(args),
         Command::Live(args) => live(args),
         Command::Interfaces => interfaces(),
@@ -141,7 +153,13 @@ fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
     let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
     // Перевод типа CLI в тип библиотеки (см. `impl From` в cli.rs).
     let min = Severity::from(args.min_severity);
-    let mut collector = Collector::default();
+    // Этап 3: для цепочек нужны сами соединения с данными, а не только сводки. Сохраняются они
+    // только по запросу: это вся память дампа.
+    let mut collector = if args.chains {
+        Collector::keeping_flows()
+    } else {
+        Collector::default()
+    };
     let stats = analysis::analyze(
         source,
         pipeline::flow_config(&args.table),
@@ -163,11 +181,53 @@ fn analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
     collector.sort();
     output::print_alert_summary(&collector);
     output::print_stats(&stats, collector.flows.len());
+    // Этап 3: цепочки атак по сохранённым соединениям. `if` — выражение: в одной ветке вектор
+    // цепочек, в другой — пустой вектор; так `chains` существует в обоих случаях и передаётся в
+    // отчёт.
+    let chains = if args.chains {
+        // Шаблон флага берётся из загруженных правил и компилируется ещё раз — библиотеке chain
+        // нужен свой Regex. Эталон тоже читается повторно (движок хранит свою копию и наружу её не
+        // отдаёт).
+        let flag = regex::bytes::Regex::new(&engine_flag(&engine))?;
+        let baseline = analysis::load_baseline(&args.rules)?;
+        let chains = attack_chains(
+            &collector.raw_flows,
+            &flag,
+            // `Option<Baseline>` -> `Option<&Baseline>`: библиотека получает ссылку, владение
+            // остаётся здесь.
+            baseline.as_ref(),
+            &ChainConfig::default(),
+            2048,
+        );
+        println!();
+        // Имя `chains` внутри блока — локальная переменная, заслоняющая модуль `chains` в
+        // выражениях; путь `chains::print_chain` при этом по-прежнему указывает на модуль —
+        // значения и модули живут в разных пространствах имён.
+        for (n, chain) in chains.iter().enumerate() {
+            chains::print_chain(n + 1, chain, false);
+        }
+        chains
+    } else {
+        Vec::new()
+    };
     if let Some(path) = &args.report {
-        report::write(path, &stats, &collector)?;
+        report::write(path, &stats, &collector, &chains)?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())
+}
+
+// Достать строку шаблона флага из разделяемого движка. Блокировка чтения берётся на время одного
+// выражения: guard — временное значение и уничтожается в конце оператора. `clone()` нужен потому,
+// что ссылка на строку не может пережить guard. Отравленную блокировку забираем как есть
+// (`PoisonError::into_inner`) — так же, как в analysis.rs.
+fn engine_flag(engine: &SharedEngine) -> String {
+    engine
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rules()
+        .flag_regex
+        .clone()
 }
 
 // Печать срабатываний не ниже порога. Сравнение `a.severity >= min` работает благодаря
@@ -340,12 +400,9 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     // Движок и поток перезагрузки правил. Перезагрузчик получает свои копии двух Arc: ячейки с
     // движком и флага остановки.
     let engine: SharedEngine = Arc::new(RwLock::new(Arc::new(analysis::load_engine(&args.rules)?)));
-    let reloader = analysis::spawn_reloader(
-        args.rules.rules.clone(),
-        args.rules.flag_regex.clone(),
-        Arc::clone(&engine),
-        Arc::clone(&stop),
-    );
+    // Перезагрузчик получает копию всех опций правил (этап 3) и свои копии двух Arc.
+    let reloader =
+        analysis::spawn_reloader(args.rules.clone(), Arc::clone(&engine), Arc::clone(&stop));
     // `args.filter.as_deref()` превращает Option<String> в Option<&str>, не забирая строку.
     let capture = LiveCapture::open(&args.interface, args.filter.as_deref(), Arc::clone(&stop))
         .with_context(|| format!("cannot capture on {}", args.interface))?;
@@ -391,7 +448,8 @@ fn live(args: LiveArgs) -> anyhow::Result<()> {
     output::print_alert_summary(&collector);
     output::print_stats(&stats, collector.flows.len());
     if let Some(path) = &args.report {
-        report::write(path, &stats, &collector)?;
+        // В живом режиме цепочки не строятся: `&[]` — пустой срез.
+        report::write(path, &stats, &collector, &[])?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())

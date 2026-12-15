@@ -31,15 +31,23 @@ pub enum Command {
     Packets(PacketsArgs),
     // Этап 2: `analyze` — анализ дампа детекторами, `inspect` — признаки одного соединения.
     Analyze(AnalyzeArgs),
+    // Этап 3: `learn` — собрать эталон чекера, `chain` — цепочки атак, `ban` — правила файрвола.
+    Learn(LearnArgs),
+    Chain(ChainArgs),
+    Ban(BanArgs),
     Inspect(InspectArgs),
     Live(LiveArgs),
     Interfaces,
 }
 
-// Опции правил — общие для `analyze`, `inspect` и `live`; подключаются через `flatten`, как
-// TableArgs. Комментарии у полей намеренно обычные (`//`), а не документирующие (`///`): clap
-// превращает doc-комментарии в текст `--help`, и справка программы изменилась бы.
-#[derive(Debug, Args)]
+// Опции правил — общие для всех команд анализа (`analyze`, `inspect`, `live`, а с этапа 3 —
+// `learn`, `chain`, `ban`); подключаются через `flatten`, как TableArgs. Комментарии у полей
+// намеренно обычные (`//`), а не документирующие (`///`): clap превращает doc-комментарии в текст
+// `--help`, и справка программы изменилась бы.
+//
+// С этапа 3 структура ещё и `Clone`: поток перезагрузки правил получает собственную копию всех
+// опций (см. `analysis::spawn_reloader`).
+#[derive(Debug, Clone, Args)]
 pub struct RulesArgs {
     // Путь к файлу правил; по умолчанию `rules.yaml` в текущем каталоге. Если файла нет, программа
     // предупреждает и работает на встроенных детекторах.
@@ -54,6 +62,11 @@ pub struct RulesArgs {
     // и менять его ради одного запуска в файле неудобно.
     #[arg(long, help = "Override flag_regex from the rules file")]
     pub flag_regex: Option<String>,
+    // Этап 3: файл эталона чекера, созданный командой `learn`. None — эталона нет: чекер не
+    // отличается от остальных клиентов. Раз опция лежит в общей структуре, она появляется у всех
+    // команд, включая `learn`, где смысла не имеет.
+    #[arg(long, short = 'b', help = "Checker baseline made by `flagsight learn`")]
+    pub baseline: Option<PathBuf>,
 }
 
 // Аргументы `analyze`.
@@ -69,6 +82,10 @@ pub struct AnalyzeArgs {
     // None — «выбрать автоматически» (см. analysis::worker_count).
     #[arg(long, help = "Analysis threads (default: number of CPUs, max 8)")]
     pub workers: Option<usize>,
+    // Этап 3: после анализа восстановить цепочки атак. Поле типа bool — флаг без значения: есть в
+    // командной строке — true.
+    #[arg(long, help = "Rebuild attack chains for flag leaks")]
+    pub chains: bool,
     #[command(flatten)]
     pub rules: RulesArgs,
     #[command(flatten)]
@@ -193,6 +210,84 @@ pub struct LiveArgs {
     pub min_severity: MinSeverity,
     #[arg(long)]
     pub workers: Option<usize>,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+// Аргументы `learn` (этап 3).
+#[derive(Debug, Args)]
+pub struct LearnArgs {
+    pub pcap: PathBuf,
+    // Окно обучения в секундах от начала захвата. None — учиться на всём файле (годится, только
+    // если в нём заведомо нет атак).
+    #[arg(long, help = "Learn only from the first N seconds of the capture")]
+    pub until: Option<u64>,
+    // Поле-вектор — опцию можно повторять: `--checker-ip 10.10.10.1 --checker-ip 10.10.10.2`. Тип
+    // `IpAddr` clap разбирает сам (через `FromStr`) и сам сообщает об ошибке в адресе. Имя опции
+    // задано явно (`long = "checker-ip"`), потому что поле названо во множественном числе.
+    #[arg(long = "checker-ip", help = "Known checker address (repeatable)")]
+    pub checker_ips: Vec<std::net::IpAddr>,
+    // Порог сходства; значение по умолчанию берётся из константы библиотеки, чтобы не расходиться с
+    // ней.
+    #[arg(long, default_value_t = flagsight_profile::baseline::DEFAULT_THRESHOLD)]
+    pub threshold: f64,
+    #[arg(long, short = 'o', default_value = "checker.json")]
+    pub output: PathBuf,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+// Аргументы `chain` (этап 3).
+#[derive(Debug, Args)]
+pub struct ChainArgs {
+    pub pcap: PathBuf,
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = "Idle gap in seconds that splits sessions"
+    )]
+    pub idle_gap: u64,
+    #[arg(long, help = "Print full requests and responses")]
+    pub full: bool,
+    // Сколько байт тела запроса и ответа показывать в `--full` и в JSON.
+    #[arg(long, default_value_t = 2048)]
+    pub max_body: usize,
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub rules: RulesArgs,
+    #[command(flatten)]
+    pub table: TableArgs,
+}
+
+// Формат скрипта блокировки. `ValueEnum` — значения опции `--format` берутся из имён вариантов:
+// `nftables`, `iptables`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BanFormat {
+    Nftables,
+    Iptables,
+}
+
+// Аргументы `ban` (этап 3).
+#[derive(Debug, Args)]
+pub struct BanArgs {
+    pub pcap: PathBuf,
+    #[arg(long, value_enum, default_value_t = BanFormat::Nftables)]
+    pub format: BanFormat,
+    // Без `--leaks` банятся только клиенты, на которых сработало правило с `ban: true`; с ним — ещё
+    // и все, кому ушёл флаг (срабатывание уровня Critical).
+    #[arg(long, help = "Also ban on any critical flag leak")]
+    pub leaks: bool,
+    #[arg(
+        long,
+        short = 'o',
+        help = "Write the script to a file instead of stdout"
+    )]
+    pub output: Option<PathBuf>,
     #[command(flatten)]
     pub rules: RulesArgs,
     #[command(flatten)]

@@ -1,14 +1,18 @@
 //! Накопление результатов анализа и запись JSON-отчёта (этап 2).
 //!
 //! `Collector` собирает краткие сводки соединений и срабатывания по мере их появления; в конце из
-//! него строятся итоговая сводка на экране и файл отчёта.
+//! него строятся итоговая сводка на экране и файл отчёта. С этапа 3 он по запросу (`analyze
+//! --chains`) сохраняет и сами соединения — для восстановления цепочек атак, а в отчёте появился
+//! раздел `chains`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
+use flagsight_chain::ChainReport;
 use flagsight_detect::{Alert, Severity};
+use flagsight_flow::Flow;
 use serde::Serialize;
 
 use crate::analysis::FlowResult;
@@ -20,15 +24,32 @@ use crate::pipeline::Stats;
 pub struct Collector {
     pub flows: Vec<FlowSummary>,
     pub alerts: Vec<Alert>,
+    // Этап 3: сохранять ли сами соединения (нужно для `analyze --chains`) и где они лежат.
+    pub keep_flows: bool,
+    pub raw_flows: Vec<Flow>,
 }
 
 impl Collector {
+    // Конструктор «с сохранением соединений»: одно поле задано, остальные — из `Default` (struct
+    // update syntax).
+    pub fn keeping_flows() -> Self {
+        Self {
+            keep_flows: true,
+            ..Self::default()
+        }
+    }
+
     // Принять результат по значению: сводка перемещается в вектор, срабатывания — тоже (`extend` из
-    // вектора забирает элементы без копирования). Сам Flow с мегабайтами данных здесь уничтожается
-    // — в памяти остаётся только краткое.
+    // вектора забирает элементы без копирования). Сам Flow с мегабайтами данных обычно здесь
+    // уничтожается — в памяти остаётся только краткое. Исключение — режим `keep_flows` (этап 3):
+    // тогда Flow перемещается в `raw_flows`. `result` разбирается по полям: каждое поле уходит
+    // своему владельцу (частичное перемещение).
     pub fn add(&mut self, result: FlowResult) {
         self.flows.push(result.summary);
         self.alerts.extend(result.alerts);
+        if self.keep_flows {
+            self.raw_flows.push(result.flow);
+        }
     }
 
     // Результаты приходят от нескольких потоков в произвольном порядке, поэтому перед выводом и
@@ -36,6 +57,7 @@ impl Collector {
     // `total_cmp`), при равном времени — по номеру соединения.
     pub fn sort(&mut self) {
         self.flows.sort_by_key(|f| f.id);
+        self.raw_flows.sort_by_key(|f| f.id);
         self.alerts
             .sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.flow_id.cmp(&b.flow_id)));
     }
@@ -71,11 +93,18 @@ struct Report<'a> {
     stats: &'a Stats,
     alerts_by_rule: BTreeMap<&'a str, usize>,
     alerts: &'a [Alert],
+    // Этап 3: цепочки атак (пустой массив, если их не строили).
+    chains: &'a [ChainReport],
     flows: &'a [FlowSummary],
 }
 
 // Запись отчёта в файл.
-pub fn write(path: &Path, stats: &Stats, collector: &Collector) -> anyhow::Result<()> {
+pub fn write(
+    path: &Path,
+    stats: &Stats,
+    collector: &Collector,
+    chains: &[ChainReport],
+) -> anyhow::Result<()> {
     let report = Report {
         tool: "flagsight",
         // Версия пакета из Cargo.toml подставляется на этапе компиляции.
@@ -83,6 +112,7 @@ pub fn write(path: &Path, stats: &Stats, collector: &Collector) -> anyhow::Resul
         stats,
         alerts_by_rule: collector.by_rule(),
         alerts: &collector.alerts,
+        chains,
         flows: &collector.flows,
     };
     // BufWriter копит мелкие записи сериализатора и отдаёт их ОС крупными кусками.

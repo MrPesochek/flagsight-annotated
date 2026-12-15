@@ -169,6 +169,10 @@ pub struct RuleSpec {
     pub description: String,
     #[serde(default)]
     pub ban: bool,
+    // Этап 3: сигнатура полезной нагрузки для команды `ban` — необязательная строка.
+    // `#[serde(default)]` для Option даёт None, если поля в YAML нет.
+    #[serde(default)]
+    pub signature: Option<String>,
     pub when: ConditionSpec,
 }
 
@@ -212,6 +216,8 @@ pub struct Rule {
     pub severity: Severity,
     pub description: String,
     pub ban: bool,
+    // Сигнатура переносится из описания в готовое правило без изменений.
+    pub signature: Option<String>,
     condition: Condition,
 }
 
@@ -281,6 +287,7 @@ impl RuleSet {
                 severity: spec.severity,
                 description: spec.description,
                 ban: spec.ban,
+                signature: spec.signature,
                 condition,
             });
         }
@@ -295,6 +302,13 @@ impl RuleSet {
         } else {
             Err(RuleError::Invalid(problems))
         }
+    }
+
+    // Найти правило по имени — линейный поиск (правил десятки). Нужен команде `ban`: по имени
+    // правила из срабатывания она достаёт его сигнатуру. Результат заимствует у набора:
+    // `Option<&Rule>`.
+    pub fn find(&self, name: &str) -> Option<&Rule> {
+        self.rules.iter().find(|r| r.name == name)
     }
 
     // Правила, сработавшие на данном наборе признаков. Возвращается ленивый итератор ссылок на
