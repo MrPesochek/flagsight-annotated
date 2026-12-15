@@ -12,6 +12,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/infrastructure",
+    "apps/flagsight",
 ]
 
 # Общие поля пакетов. В каждом крейте пишем `edition.workspace = true` и т.п., чтобы не дублировать.
@@ -31,6 +32,10 @@ flagsight-application = { path = "crates/application" }
 flagsight-infrastructure = { path = "crates/infrastructure" }
 # thiserror — для библиотек: генерирует Display и std::error::Error для нашего enum ошибок.
 thiserror = "2"
+# anyhow — для приложения (бинарника): одна динамическая ошибка с цепочкой причин и контекстом.
+anyhow = "1"
+# clap с фичей derive: аргументы командной строки описываются структурой с атрибутами.
+clap = { version = "4", features = ["derive"] }
 
 # Общая строгость для всех крейтов, как в лекции 5.
 [workspace.lints.rust]
