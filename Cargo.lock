@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "flagsight-application"
+version = "0.1.0"
+dependencies = [
+ "flagsight-domain",
+ "thiserror",
+]
+
+[[package]]
 name = "flagsight-domain"
 version = "0.1.0"
 dependencies = [
